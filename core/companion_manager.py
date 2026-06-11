@@ -33,14 +33,14 @@ from config import (
     MAX_HISTORY_EXCHANGES,
     COMPANION_SYSTEM_PROMPT,
 )
-from hotkey_monitor import GlobalPushToTalkMonitor
-from dictation_manager import DictationManager
-from whisper_provider import WhisperProvider
-from screen_capture import capture_all_monitors
-from gemini_api import GeminiAPI
-from tts_client import EdgeTTSClient
-from overlay_window import OverlayWindow
-from floating_mic import FloatingMic
+from core.hotkey_monitor import GlobalPushToTalkMonitor
+from core.dictation_manager import DictationManager
+from providers.whisper_provider import WhisperProvider
+from core.screen_capture import capture_all_monitors
+from providers.gemini_api import GeminiAPI
+from providers.tts_client import EdgeTTSClient
+from ui.overlay_window import OverlayWindow
+from ui.floating_mic import FloatingMic
 
 
 class CompanionManager:

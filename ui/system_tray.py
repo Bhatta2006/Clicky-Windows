@@ -66,7 +66,7 @@ def set_startup_enabled(enabled: bool):
         else:
             pythonw_exe = exe
 
-        project_dir = os.path.dirname(os.path.abspath(__file__))
+        project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         main_py = os.path.join(project_dir, "main.py")
 
         # PowerShell script to generate shortcut

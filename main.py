@@ -46,13 +46,13 @@ def main():
     root.protocol("WM_DELETE_WINDOW", lambda: None)
 
     # ── Boot the companion ────────────────────────────────────────────────────
-    from companion_manager import CompanionManager
+    from core.companion_manager import CompanionManager
 
     manager = CompanionManager(root)
 
     # ── System tray icon ──────────────────────────────────────────────────────
     # Runs pystray on a daemon thread so it doesn't block the tkinter loop.
-    from system_tray import run_system_tray
+    from ui.system_tray import run_system_tray
 
     tray_icon = run_system_tray(manager)
 

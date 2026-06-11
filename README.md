@@ -97,12 +97,21 @@ GEMINI_API_KEY=your_gemini_api_key_here
 ## 📂 Project Structure
 
 *   [main.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/main.py): Entry point setting up Tkinter mainloop and thread orchestration.
-*   [companion_manager.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/companion_manager.py): Core state manager for audio capture, model requests, and animations.
-*   [overlay_window.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/overlay_window.py): High-performance borderless, click-through tkinter canvas overlay.
-*   [system_tray.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/system_tray.py): Tray icon and Windows registry startup options.
-*   [dictation_manager.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/dictation_manager.py): Continuous sounddevice recording with a rolling 500ms pre-record buffer.
-*   [whisper_provider.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/whisper_provider.py): Local `faster-whisper` transcription handler.
-*   [claude_api.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/claude_api.py) / [gemini_api.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/gemini_api.py): Gemini/Claude multimodal vision connection wrapper.
+*   `core/`: Core state logic and controllers.
+    *   [companion_manager.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/core/companion_manager.py): Central companion manager coordinating state transitions.
+    *   [dictation_manager.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/core/dictation_manager.py): Microphone sounddevice recording loop with a rolling 500ms pre-record buffer.
+    *   [hotkey_monitor.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/core/hotkey_monitor.py): Global hotkey hook manager.
+    *   [screen_capture.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/core/screen_capture.py): Multi-monitor screenshot utility.
+*   `ui/`: User interface and visual layers.
+    *   [system_tray.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/ui/system_tray.py): Tray icon menu and Windows startup registration.
+    *   [overlay_window.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/ui/overlay_window.py): Click-through Tkinter overlay window canvas.
+    *   [panel_window.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/ui/panel_window.py): Control panel UI settings.
+    *   [floating_mic.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/ui/floating_mic.py): The floating companion mic overlay.
+*   `providers/`: Model API clients and translation backends.
+    *   [gemini_api.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/gemini_api.py): Google Gemini Flash 2.0 streaming vision API client.
+    *   [whisper_provider.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/whisper_provider.py): Local `faster-whisper` transcription handler.
+    *   [tts_client.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/tts_client.py): Edge-TTS client wrapper.
+    *   [elevenlabs_client.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/elevenlabs_client.py): ElevenLabs TTS fallback client.
 
 ---
 

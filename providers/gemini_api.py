@@ -149,7 +149,7 @@ class GeminiAPI:
         if audio_wav_bytes:
             print("[OpenRouter] Transcribing audio command locally via Whisper...")
             try:
-                from whisper_provider import WhisperProvider
+                from providers.whisper_provider import WhisperProvider
 
                 wp = WhisperProvider()
                 user_text = wp.transcribe_wav(audio_wav_bytes).strip()
