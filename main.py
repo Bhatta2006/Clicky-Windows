@@ -13,6 +13,12 @@ Launch order:
 """
 
 import sys
+import io
+
+# Force UTF-8 for stdout to prevent UnicodeEncodeErrors with emojis on Windows
+if sys.stdout is not None and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+
 import tkinter as tk
 
 # Windows-only: raise the DPI awareness level so the overlay window

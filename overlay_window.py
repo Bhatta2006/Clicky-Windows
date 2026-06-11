@@ -19,6 +19,7 @@ Voice states (match CompanionVoiceState in the Mac code):
 """
 
 import ctypes
+from ctypes import wintypes
 import math
 import threading
 import time
@@ -83,16 +84,34 @@ class OverlayWindow:
     # ──────────────────────────────────────────────────────────────────────────
 
     def _build_window(self):
-        """Create the full-screen transparent overlay window."""
+        """Create the full-screen transparent overlay window spanning all monitors."""
         self._window = tk.Toplevel(self._root)
         self._window.title("Clicky Overlay")
 
-        screen_width = self._window.winfo_screenwidth()
-        screen_height = self._window.winfo_screenheight()
+        SM_XVIRTUALSCREEN = 76
+        SM_YVIRTUALSCREEN = 77
+        SM_CXVIRTUALSCREEN = 78
+        SM_CYVIRTUALSCREEN = 79
+
+        try:
+            vx = ctypes.windll.user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+            vy = ctypes.windll.user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+            vw = ctypes.windll.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+            vh = ctypes.windll.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+        except Exception:
+            vw = 0
+            vh = 0
+
+        # Fallback to primary screen if virtual screen metrics fail
+        if vw == 0 or vh == 0:
+            vx = 0
+            vy = 0
+            vw = self._window.winfo_screenwidth()
+            vh = self._window.winfo_screenheight()
 
         # Remove window chrome and position at screen origin
         self._window.overrideredirect(True)
-        self._window.geometry(f"{screen_width}x{screen_height}+0+0")
+        self._window.geometry(f"{vw}x{vh}+{vx}+{vy}")
 
         # Always-on-top (matches NSPanel .screenSaver window level)
         self._window.attributes("-topmost", True)
@@ -108,8 +127,8 @@ class OverlayWindow:
         # Canvas fills the entire window; background matches the transparent colour
         self._canvas = tk.Canvas(
             self._window,
-            width=screen_width,
-            height=screen_height,
+            width=vw,
+            height=vh,
             bg=OVERLAY_BG_COLOR,
             highlightthickness=0,
         )
@@ -188,8 +207,18 @@ class OverlayWindow:
         canvas_target_y = target_screen_y - self._window.winfo_y()
 
         # Clamp to overlay bounds with 20 px padding
-        canvas_width = self._canvas.winfo_width() or self._window.winfo_screenwidth()
-        canvas_height = self._canvas.winfo_height() or self._window.winfo_screenheight()
+        canvas_width = self._canvas.winfo_width()
+        canvas_height = self._canvas.winfo_height()
+        if canvas_width <= 1:
+            try:
+                canvas_width = ctypes.windll.user32.GetSystemMetrics(78) # SM_CXVIRTUALSCREEN
+                canvas_height = ctypes.windll.user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
+            except Exception:
+                pass
+            if canvas_width <= 1:
+                canvas_width = self._window.winfo_screenwidth()
+                canvas_height = self._window.winfo_screenheight()
+
         clamped_target_x = max(20, min(canvas_target_x, canvas_width - 20))
         clamped_target_y = max(20, min(canvas_target_y, canvas_height - 20))
 
@@ -276,6 +305,16 @@ class OverlayWindow:
         start_x = self._cursor_x
         start_y = self._cursor_y
 
+        # Save the original OS cursor position before we move it
+        try:
+            point = wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+            orig_os_x = point.x
+            orig_os_y = point.y
+        except Exception:
+            orig_os_x = start_x + self._window.winfo_x()
+            orig_os_y = start_y + self._window.winfo_y()
+
         distance = math.hypot(destination_x - start_x, destination_y - start_y)
 
         # Flight duration scales with distance: 0.6 s minimum, 1.4 s maximum
@@ -313,6 +352,15 @@ class OverlayWindow:
 
             self._cursor_x = int(bx)
             self._cursor_y = int(by)
+            
+            # Move the actual Windows mouse cursor
+            screen_x = self._cursor_x + self._window.winfo_x()
+            screen_y = self._cursor_y + self._window.winfo_y()
+            try:
+                ctypes.windll.user32.SetCursorPos(screen_x, screen_y)
+            except Exception:
+                pass
+                
             self._root.after(0, self._redraw)
             time.sleep(frame_interval)
 
@@ -334,14 +382,24 @@ class OverlayWindow:
         self._navigation_mode = "navigating"
         self._root.after(0, lambda: setattr(self, "_navigation_bubble_text", ""))
 
-        # Get current mouse position for return destination
+        # Check if the user moved the mouse during the 3 second hold
         try:
-            point = ctypes.wintypes.POINT()
-            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
-            return_x = point.x - self._window.winfo_x() + 20
-            return_y = point.y - self._window.winfo_y() + 20
+            current_point = wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(current_point))
+            expected_x = self._cursor_x + self._window.winfo_x()
+            expected_y = self._cursor_y + self._window.winfo_y()
+            
+            # If they moved it more than 10 pixels, abort return flight
+            if math.hypot(current_point.x - expected_x, current_point.y - expected_y) > 10:
+                self._navigation_mode = "following"
+                self._navigation_bubble_text = ""
+                return
         except Exception:
-            return_x, return_y = self._cursor_x, self._cursor_y
+            pass
+
+        # We want to return the mouse to where it was originally
+        return_x = orig_os_x - self._window.winfo_x() + 20
+        return_y = orig_os_y - self._window.winfo_y() + 20
 
         return_start_x = self._cursor_x
         return_start_y = self._cursor_y
@@ -375,6 +433,15 @@ class OverlayWindow:
 
             self._cursor_x = int(bx)
             self._cursor_y = int(by)
+            
+            # Move the actual Windows mouse cursor
+            screen_x = self._cursor_x + self._window.winfo_x()
+            screen_y = self._cursor_y + self._window.winfo_y()
+            try:
+                ctypes.windll.user32.SetCursorPos(screen_x, screen_y)
+            except Exception:
+                pass
+                
             self._root.after(0, self._redraw)
             time.sleep(frame_interval)
 

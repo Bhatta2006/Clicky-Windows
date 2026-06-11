@@ -1,42 +1,68 @@
-# Clicky Windows
+# <p align="center"><img src="assets/clicky_hero.png" alt="Clicky Windows Hero" width="600"/></p>
 
-Windows port of [Clicky](https://github.com/farzaa/clicky) — an AI companion that lives next to your cursor, sees your screen, listens to your voice, and points at UI elements.
+# <p align="center">✨ Clicky Windows ✨</p>
+<p align="center">
+  <strong>The AI Cursor Companion that Sees, Listens, and Points on Windows</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.10+-blue?style=for-the-badge&logo=python&logoColor=white" alt="Python Version"/>
+  <img src="https://img.shields.io/badge/OS-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="OS Windows"/>
+  <img src="https://img.shields.io/badge/Model-Gemini%202.0%20Flash-F4B400?style=for-the-badge&logo=googlegemini&logoColor=white" alt="Gemini model"/>
+  <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License MIT"/>
+</p>
 
 ---
 
-## Quick Start
+**Clicky Windows** is the Windows companion port of the original macOS [Clicky](https://github.com/farzaa/clicky). It lives directly next to your cursor, tracks your active screen, processes your voice input, and interacts visually by flying and pointing at UI elements on your monitor using smooth parabolic Bezier flight paths.
+
+With local Speech-to-Text (STT) and Text-to-Speech (TTS), Clicky responds instantly and dramatically reduces API costs while delivering a highly interactive, futuristic user experience.
+
+---
+
+## 🌟 Key Features
+
+*   🎯 **Parabolic Cursor Flight**: Custom Bezier-curve animations guide Clicky's glowing pointer directly to coordinates referenced by Gemini.
+*   🎙️ **Always-Listening Pre-Record Buffer**: Captures the words spoken just *before* you press the hotkey, preventing audio clipping.
+*   🖥️ **Multi-Monitor Vision**: Captures screenshots of all connected displays and maps normalized `(1000, 1000)` coordinates correctly across monitors.
+*   ⚡ **Local & Cost-Free Audio Pipeline**:
+    *   **STT**: Local transcription via `faster-whisper` (utilizes GPU/CPU efficiently).
+    *   **TTS**: Edge-TTS integration utilizing Microsoft's online translation service—no API key required!
+*   🤖 **Gemini Flash 2.0 Integration**: Blazing fast multimodal vision and chat response.
+*   📥 **System Tray Companion**: A minimalist blue icon in the notification area with settings for automatic launch at system boot.
+
+---
+
+## 🛠️ Architecture
+
+Clicky Windows replaces the Apple-exclusive macOS APIs with robust, cross-platform Python libraries:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                  Windows System Tray App                │
+│              (Python + pystray + tkinter)               │
+├─────────────────────────────────────────────────────────┤
+│  Global Hotkey (Triple-Ctrl) ←  keyboard / ctypes       │
+│  Microphone Capture        ←  sounddevice / numpy       │
+│  Screen Capture            ←  mss (multi-monitor)       │
+│  Floating Overlay Window   ←  tkinter Toplevel (topmost)│
+│  Audio Playback (TTS)      ←  edge-tts / pygame.mixer   │
+├─────────────────────────────────────────────────────────┤
+│                     Gemini API Proxy                    │
+│      Proxies /chat requests to Google Gemini Flash      │
+└─────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 🚀 Quick Start
 
 ### 1. Prerequisites
+- **Python 3.10+** (ensure you check **"Add Python to PATH"** during installation).
+- **Run as Administrator** (required to hook the global keyboard hotkeys system-wide).
 
-- **Python 3.10+** (check "Add Python to PATH" during install)
-- **Node.js 18+** (only if you choose to deploy the Cloudflare Worker proxy)
-- **Run as Administrator** (required for capturing global keyboard hotkeys system-wide)
-
-### 2. Configure Gemini API
-
-Open `config.py` and set your API connection. You have two options:
-
-- **Option A (Direct - Recommended)**: Paste your Gemini API key directly:
-  ```python
-  GEMINI_API_KEY = "your-api-key-here"
-  WORKER_BASE_URL = None
-  ```
-- **Option B (Cloudflare Worker)**: Set up the worker in `clicky/worker/` and deploy it:
-  ```bat
-  cd ..\clicky\worker
-  npm install
-  npx wrangler login
-  npx wrangler secret put GEMINI_API_KEY
-  npx wrangler deploy
-  ```
-  Then paste the deployed URL into `config.py`:
-  ```python
-  WORKER_BASE_URL = "https://clicky-proxy.yourname.workers.dev"
-  ```
-
-### 3. Install Python dependencies
-
-Make sure your virtual environment is active, then install the dependencies:
+### 2. Install Python Dependencies
+Set up your virtual environment and install the required libraries:
 
 ```bat
 cd clicky-windows
@@ -45,70 +71,41 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-*Note: All local model downloads (like Whisper) are stored on the E: drive under `E:\MacroHard\Clicky Windows\models\` to preserve C: drive space.*
+> 💡 *Note: Whisper models and other local downloads are saved in the `models/` directory in the parent workspace to preserve primary drive space.*
 
-### 4. Run
+### 3. Configure API Connection
+Create a `.env` file in the `clicky-windows/` folder:
 
-```bat
-.venv\Scripts\activate
-python main.py
+```ini
+GEMINI_API_KEY=your_gemini_api_key_here
+# Optional Cloudflare Worker Proxy URL:
+# WORKER_BASE_URL=https://clicky-proxy.yourname.workers.dev
 ```
 
-> Must be run as **Administrator** for the global hotkey to capture the Ctrl key press system-wide.
+---
+
+## 🎮 How to Use
+
+1.  **Launch the App**: Run `python main.py` in an **Administrator** command prompt.
+2.  **System Tray**: Look for the blue circle icon in the Windows taskbar system tray. Right-click to show settings, toggle **Start at Boot**, or quit the application.
+3.  **Activate Clicky**: **Hold Ctrl** down to record, and **release it** to send your query.
+4.  **Speech & Vision**: While holding the hotkey, speak your prompt. Clicky grabs a screenshot of your screens, transcribes your speech, streams it to Gemini, and plays the response out loud.
+5.  **Watch the Cursor**: If Gemini references an element on your screen, watch the overlay cursor fly gracefully to point to it!
 
 ---
 
-## Usage
+## 📂 Project Structure
 
-- Clicky appears in the **Windows system tray** (bottom-right notification area).
-- **Right-click** the tray icon → **Open Clicky** to see the control panel.
-- **Triple-press Ctrl** to activate Clicky.
-- **Hold Ctrl** down to speak, and release it to send your query.
-- Clicky will process your speech locally with `faster-whisper`, call Gemini, display the response, and read it back using `edge-tts`.
-- The blue cursor overlay appears and flies to UI elements Gemini references.
-
-
----
-
-## Project Structure
-
-| File | Replaces (Mac) | Purpose |
-|---|---|---|
-| `main.py` | `leanring_buddyApp.swift` | Entry point |
-| `companion_manager.py` | `CompanionManager.swift` | Central state machine |
-| `system_tray.py` | `MenuBarPanelManager.swift` | System tray icon |
-| `panel_window.py` | `CompanionPanelView.swift` | Control panel UI |
-| `overlay_window.py` | `OverlayWindow.swift` | Transparent cursor overlay |
-| `hotkey_monitor.py` | `GlobalPushToTalkShortcutMonitor.swift` | Global Ctrl+Alt hotkey |
-| `dictation_manager.py` | `BuddyDictationManager.swift` | Microphone capture |
-| `assemblyai_provider.py` | `AssemblyAIStreamingTranscriptionProvider.swift` | Real-time transcription |
-| `screen_capture.py` | `CompanionScreenCaptureUtility.swift` | Multi-monitor screenshots |
-| `claude_api.py` | `ClaudeAPI.swift` | Claude SSE streaming + POINT tag parsing |
-| `elevenlabs_client.py` | `ElevenLabsTTSClient.swift` | Text-to-speech playback |
-| `config.py` | `AppBundleConfiguration.swift` | Centralised configuration |
+*   [main.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/main.py): Entry point setting up Tkinter mainloop and thread orchestration.
+*   [companion_manager.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/companion_manager.py): Core state manager for audio capture, model requests, and animations.
+*   [overlay_window.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/overlay_window.py): High-performance borderless, click-through tkinter canvas overlay.
+*   [system_tray.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/system_tray.py): Tray icon and Windows registry startup options.
+*   [dictation_manager.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/dictation_manager.py): Continuous sounddevice recording with a rolling 500ms pre-record buffer.
+*   [whisper_provider.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/whisper_provider.py): Local `faster-whisper` transcription handler.
+*   [claude_api.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/claude_api.py) / [gemini_api.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/gemini_api.py): Gemini/Claude multimodal vision connection wrapper.
 
 ---
 
-## What's Unchanged vs. Mac
+## 📄 License
 
-| Component | Status |
-|---|---|
-| Cloudflare Worker | ✅ Identical |
-| Claude API calls | ✅ Identical |
-| AssemblyAI WebSocket protocol | ✅ Identical |
-| ElevenLabs TTS | ✅ Identical |
-| `[POINT:x,y:label:screenN]` parsing | ✅ Identical |
-| Bezier arc flight maths | ✅ Identical |
-| System prompt | ✅ Identical |
-| Conversation history management | ✅ Identical |
-
----
-
-## Running for Free (No API Costs)
-
-By default, the voice parts are already 100% free and local:
-- **STT**: `faster-whisper` runs locally on your machine.
-- **TTS**: `edge-tts` calls Microsoft's online Edge translation service without any API keys or subscriptions.
-
-The only external API used is **Google Gemini Flash 2.0** for vision and chat reasoning. Gemini offers a very generous free tier (see Google AI Studio for details).
-
+This project is licensed under the MIT License. See [LICENSE](file:///e:/MacroHard/Clicky%20Windows/clicky/LICENSE) for details.

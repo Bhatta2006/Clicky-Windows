@@ -40,7 +40,7 @@ from screen_capture import capture_all_monitors
 from gemini_api import GeminiAPI
 from tts_client import EdgeTTSClient
 from overlay_window import OverlayWindow
-from panel_window import PanelWindow
+from floating_mic import FloatingMic
 
 
 class CompanionManager:
@@ -74,7 +74,8 @@ class CompanionManager:
 
         # ── UI components ────────────────────────────────────────────────────
         self._overlay = OverlayWindow(root)
-        self._panel = PanelWindow(root, self)
+        self._panel = FloatingMic(root, self)
+        self._root.after(300, self._panel.show)  # Show the mic after boot
 
         # ── API clients ──────────────────────────────────────────────────────
         self._gemini = GeminiAPI(model=self._selected_model)
@@ -114,14 +115,14 @@ class CompanionManager:
         print(f"[Companion] Model switched to {model_name}")
 
     def show_panel(self):
-        """Open the floating control panel (triggered from tray icon)."""
+        """Open the floating mic (triggered from tray icon)."""
         self._root.after(0, self._panel.show)
 
     def quit(self):
         """Clean shutdown of all subsystems."""
         print("[Companion] Shutting down…")
         # self._hotkey_monitor.stop()
-        self._dictation.stop_recording()
+        self._dictation.shutdown()
         self._tts.stop_playback()
         self._pipeline_cancel_event.set()
         self._root.after(0, self._root.quit)
@@ -142,7 +143,7 @@ class CompanionManager:
 
     def _on_push_to_talk_pressed(self):
         """
-        Start recording. Runs audio init on a background thread.
+        Start recording immediately.
         """
         # Cancel any in-progress response pipeline
         self._pipeline_cancel_event.set()
@@ -154,12 +155,7 @@ class CompanionManager:
 
         # Start audio capture + audio buffer
         self._whisper.start()
-
-        def _do_start():
-            self._dictation.start_recording()
-            print("[Companion] Recording started")
-
-        threading.Thread(target=_do_start, daemon=True).start()
+        self._dictation.start_recording()
 
     def _on_push_to_talk_released(self):
         """
@@ -297,16 +293,14 @@ class CompanionManager:
             cursor_screens = [s for s in screenshots if s.is_cursor_screen]
             target_capture = cursor_screens[0] if cursor_screens else screenshots[0]
 
-        screenshot_px_x, screenshot_px_y = coordinate
+        norm_x, norm_y = coordinate
 
-        clamped_px_x = max(0, min(screenshot_px_x, target_capture.screenshot_width))
-        clamped_px_y = max(0, min(screenshot_px_y, target_capture.screenshot_height))
+        clamped_norm_x = max(0, min(norm_x, 1000))
+        clamped_norm_y = max(0, min(norm_y, 1000))
 
-        scale_x = target_capture.display_width / target_capture.screenshot_width
-        scale_y = target_capture.display_height / target_capture.screenshot_height
-
-        display_local_x = clamped_px_x * scale_x
-        display_local_y = clamped_px_y * scale_y
+        # We treat the coordinate from Gemini as a 0-1000 normalized point
+        display_local_x = (clamped_norm_x / 1000.0) * target_capture.display_width
+        display_local_y = (clamped_norm_y / 1000.0) * target_capture.display_height
 
         screen_x = int(display_local_x + target_capture.display_left)
         screen_y = int(display_local_y + target_capture.display_top)

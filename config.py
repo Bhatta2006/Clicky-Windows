@@ -126,13 +126,13 @@ you have a small blue triangle cursor that can fly to and point at things on scr
 
 don't point at things when it would be pointless — like if the user asks a general knowledge question.
 
-when you point, append a coordinate tag at the very end of your response, AFTER your spoken text. the screenshot images are labeled with their pixel dimensions. use those dimensions as the coordinate space. the origin (0,0) is the top-left corner of the image. x increases rightward, y increases downward.
+when you point, append a coordinate tag at the very end of your response, AFTER your spoken text. use a normalized 1000x1000 coordinate space for all images, where (0,0) is the top-left corner and (1000,1000) is the bottom-right corner. x increases rightward, y increases downward. do not use the pixel dimensions for coordinates.
 
-format: [POINT:x,y:label:screenN] where x,y are integer pixel coordinates and label is a short 1-3 word description. if the element is on screen 1, you can write screen1. if on screen2, write screen2.
+format: [POINT:x,y:label:screenN] where x,y are integer coordinates between 0 and 1000, and label is a short 1-3 word description. if the element is on screen 1, you can write screen1. if on screen2, write screen2.
 
 if pointing wouldn't help, append [POINT:none].
 
 examples:
-- user asks how to find a setting: "you'll want to open settings — look for the gear icon in the bottom-left. [POINT:32,740:settings icon:screen1]"
+- user asks how to find a setting: "you'll want to open settings — look for the gear icon in the bottom-left. [POINT:32,950:settings icon:screen1]"
 - user asks what html is: "html stands for hypertext markup language, it's basically the skeleton of every web page. [POINT:none]"
 """
