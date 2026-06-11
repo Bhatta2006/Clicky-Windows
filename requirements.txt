@@ -1,0 +1,11 @@
+requests
+sounddevice
+numpy
+pygame
+pystray
+Pillow
+keyboard
+mss
+pywin32
+edge-tts
+faster-whisper

@@ -1,0 +1,576 @@
+"""
+overlay_window.py — Full-screen transparent click-through cursor overlay.
+
+Mirrors OverlayWindow.swift + BlueCursorView:
+  - A frameless, always-on-top, transparent tkinter Toplevel covers the screen.
+  - WS_EX_LAYERED + WS_EX_TRANSPARENT (via ctypes) makes it click-through.
+  - The blue triangle cursor follows the mouse position (polled at ~60 fps).
+  - When push-to-talk is active, the triangle switches to a pulsing waveform.
+  - When waiting for Claude, it shows a spinning arc.
+  - When the AI speaks the response text streams into a speech bubble.
+  - When Claude sends a [POINT:x,y] tag, the cursor flies along a bezier arc
+    to the target and shows a speech bubble, then returns to the mouse.
+
+Voice states (match CompanionVoiceState in the Mac code):
+    "idle"       — triangle follows mouse
+    "listening"  — waveform bars pulse (audio power-driven)
+    "processing" — spinning arc
+    "responding" — triangle + response text bubble
+"""
+
+import ctypes
+import math
+import threading
+import time
+import tkinter as tk
+
+from config import (
+    CURSOR_BLUE,
+    OVERLAY_BG_COLOR,
+    BUBBLE_BG_COLOR,
+    TEXT_PRIMARY_COLOR,
+)
+
+# Windows GWL constants for SetWindowLong
+_GWL_EXSTYLE         = -20
+_WS_EX_LAYERED       = 0x00080000
+_WS_EX_TRANSPARENT   = 0x00000020
+
+# Pointer phrases — same list as Mac's navigationPointerPhrases
+_POINTER_PHRASES = [
+    "right here!",
+    "this one!",
+    "over here!",
+    "found it!",
+    "here it is!",
+    "click this!",
+]
+
+
+class OverlayWindow:
+    """
+    Full-screen transparent click-through companion overlay.
+    All public methods that touch tkinter must be called from the main thread
+    or via root.after().
+    """
+
+    def __init__(self, root: tk.Tk):
+        self._root = root
+        self._voice_state = "idle"
+        self._response_text = ""
+        self._audio_power_level = 0.0
+
+        # Bezier flight animation state
+        self._navigation_mode = "following"   # "following" | "navigating" | "pointing"
+        self._cursor_x = 200
+        self._cursor_y = 200
+        self._navigation_bubble_text = ""
+        self._nav_animation_stop_event = threading.Event()
+
+        # Spinner animation angle
+        self._spinner_angle = 0
+
+        self._window: tk.Toplevel | None = None
+        self._canvas: tk.Canvas | None = None
+
+        self._cursor_tracker_timer_id = None
+        self._spinner_timer_id = None
+
+        self._build_window()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Window construction
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _build_window(self):
+        """Create the full-screen transparent overlay window."""
+        self._window = tk.Toplevel(self._root)
+        self._window.title("Clicky Overlay")
+
+        screen_width  = self._window.winfo_screenwidth()
+        screen_height = self._window.winfo_screenheight()
+
+        # Remove window chrome and position at screen origin
+        self._window.overrideredirect(True)
+        self._window.geometry(f"{screen_width}x{screen_height}+0+0")
+
+        # Always-on-top (matches NSPanel .screenSaver window level)
+        self._window.attributes("-topmost", True)
+
+        # The transparent-colour trick: all pixels of OVERLAY_BG_COLOR become
+        # see-through. We draw the blue cursor on top; the rest is transparent.
+        self._window.attributes("-transparentcolor", OVERLAY_BG_COLOR)
+        self._window.configure(bg=OVERLAY_BG_COLOR)
+
+        # Apply WS_EX_TRANSPARENT so mouse events fall through to windows below
+        self._apply_click_through()
+
+        # Canvas fills the entire window; background matches the transparent colour
+        self._canvas = tk.Canvas(
+            self._window,
+            width=screen_width,
+            height=screen_height,
+            bg=OVERLAY_BG_COLOR,
+            highlightthickness=0,
+        )
+        self._canvas.pack()
+
+        # Start hidden — show() makes it visible
+        self._window.withdraw()
+
+    def _apply_click_through(self):
+        """
+        Make the window pass mouse events through to whatever is beneath it.
+        Uses the Windows extended window style WS_EX_TRANSPARENT, applied via
+        ctypes — equivalent to NSPanel.ignoresMouseEvents = true on macOS.
+        """
+        try:
+            hwnd = self._window.winfo_id()
+            current_style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            new_style = current_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT
+            ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, new_style)
+        except Exception as error:
+            print(f"[Overlay] Could not apply click-through style: {error}")
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Public API
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def show(self):
+        """Make the overlay visible and start the cursor-tracking loop."""
+        self._window.deiconify()
+        self._start_cursor_tracking()
+
+    def hide(self):
+        """Hide the overlay and stop tracking."""
+        self._stop_cursor_tracking()
+        if self._window:
+            self._window.withdraw()
+
+    def set_voice_state(self, state: str, response_text: str = ""):
+        """
+        Update the visual voice state.
+
+        Parameters
+        ----------
+        state:         "idle" | "listening" | "processing" | "responding"
+        response_text: Text to display in the response bubble when responding.
+        """
+        self._voice_state = state
+        self._response_text = response_text
+
+        if state == "processing":
+            self._start_spinner_animation()
+        else:
+            self._stop_spinner_animation()
+
+        self._redraw()
+
+    def set_audio_power_level(self, level: float):
+        """Update the audio power level for the waveform visualiser (0.0–1.0)."""
+        self._audio_power_level = level
+        if self._voice_state == "listening":
+            self._redraw()
+
+    def animate_point_to(self, target_screen_x: int, target_screen_y: int, label: str = ""):
+        """
+        Fly the cursor along a parabolic bezier arc to target_screen_x/y.
+        Mirrors startNavigatingToElement() → animateBezierFlightArc() in OverlayWindow.swift.
+
+        Coordinates are in Windows virtual screen space (pixels, top-left origin).
+        The overlay covers only the primary monitor by default, so we convert
+        screen coords to canvas-local coords.
+        """
+        # Convert absolute screen coordinates to canvas-local coordinates.
+        canvas_target_x = target_screen_x - self._window.winfo_x()
+        canvas_target_y = target_screen_y - self._window.winfo_y()
+
+        # Clamp to overlay bounds with 20 px padding
+        canvas_width  = self._canvas.winfo_width()  or self._window.winfo_screenwidth()
+        canvas_height = self._canvas.winfo_height() or self._window.winfo_screenheight()
+        clamped_target_x = max(20, min(canvas_target_x, canvas_width  - 20))
+        clamped_target_y = max(20, min(canvas_target_y, canvas_height - 20))
+
+        # Stop any in-progress navigation
+        self._nav_animation_stop_event.set()
+        self._nav_animation_stop_event = threading.Event()
+
+        self._navigation_mode = "navigating"
+        self._navigation_bubble_text = ""
+
+        stop_event = self._nav_animation_stop_event
+
+        threading.Thread(
+            target=self._run_bezier_flight,
+            args=(clamped_target_x, clamped_target_y, label, stop_event),
+            daemon=True,
+        ).start()
+
+    def clear_navigation(self):
+        """Cancel any active navigation and return to cursor-following mode."""
+        self._nav_animation_stop_event.set()
+        self._nav_animation_stop_event = threading.Event()
+        self._navigation_mode = "following"
+        self._navigation_bubble_text = ""
+        self._redraw()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Cursor tracking (~60 fps poll)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _start_cursor_tracking(self):
+        self._stop_cursor_tracking()
+        self._schedule_cursor_update()
+
+    def _stop_cursor_tracking(self):
+        if self._cursor_tracker_timer_id is not None:
+            self._root.after_cancel(self._cursor_tracker_timer_id)
+            self._cursor_tracker_timer_id = None
+
+    def _schedule_cursor_update(self):
+        self._cursor_tracker_timer_id = self._root.after(16, self._update_cursor_position)
+
+    def _update_cursor_position(self):
+        """Poll Windows cursor position and update canvas (~60 fps)."""
+        if self._navigation_mode != "following":
+            # Let the bezier animation control position during navigation
+            self._schedule_cursor_update()
+            return
+
+        try:
+            point = ctypes.wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+            # Convert screen coords to overlay-local coords
+            overlay_x = point.x - self._window.winfo_x()
+            overlay_y = point.y - self._window.winfo_y()
+            # Offset so the cursor tip aligns correctly (mirrors Mac +35, +25 offset)
+            self._cursor_x = overlay_x + 20
+            self._cursor_y = overlay_y + 20
+        except Exception:
+            pass
+
+        self._redraw()
+        self._schedule_cursor_update()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Bezier arc flight (mirrors animateBezierFlightArc in Swift)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _run_bezier_flight(
+        self,
+        destination_x: int,
+        destination_y: int,
+        label: str,
+        stop_event: threading.Event,
+    ):
+        """
+        Animate the cursor along a quadratic bezier arc from its current
+        position to (destination_x, destination_y), then point and fly back.
+
+        Runs entirely on a daemon thread. Schedules redraws via root.after().
+        """
+        start_x = self._cursor_x
+        start_y = self._cursor_y
+
+        distance = math.hypot(destination_x - start_x, destination_y - start_y)
+
+        # Flight duration scales with distance: 0.6 s minimum, 1.4 s maximum
+        flight_duration_seconds = min(max(distance / 800.0, 0.6), 1.4)
+        frame_interval = 1.0 / 60.0
+        total_frames   = int(flight_duration_seconds / frame_interval)
+
+        # Control point: midpoint lifted upward by up to 80 px
+        mid_x = (start_x + destination_x) / 2.0
+        mid_y = (start_y + destination_y) / 2.0
+        arc_height   = min(distance * 0.2, 80.0)
+        control_x    = mid_x
+        control_y    = mid_y - arc_height
+
+        # ── Forward flight ──
+        for frame in range(total_frames + 1):
+            if stop_event.is_set():
+                return
+
+            linear_t  = frame / total_frames
+            # Smoothstep easing: 3t² − 2t³
+            t = linear_t * linear_t * (3.0 - 2.0 * linear_t)
+
+            one_minus_t = 1.0 - t
+            bx = one_minus_t**2 * start_x + 2*one_minus_t*t * control_x + t**2 * destination_x
+            by = one_minus_t**2 * start_y + 2*one_minus_t*t * control_y + t**2 * destination_y
+
+            self._cursor_x = int(bx)
+            self._cursor_y = int(by)
+            self._root.after(0, self._redraw)
+            time.sleep(frame_interval)
+
+        if stop_event.is_set():
+            return
+
+        # ── Arrived at target: show pointing bubble ──
+        self._navigation_mode = "pointing"
+        pointer_phrase = label if label else import_random_phrase()
+        self._root.after(0, lambda: self._stream_nav_bubble(pointer_phrase, stop_event))
+
+        # Hold pointing pose for 3 seconds
+        time.sleep(3.0)
+
+        if stop_event.is_set():
+            return
+
+        # ── Return flight back to cursor ──
+        self._navigation_mode = "navigating"
+        self._root.after(0, lambda: setattr(self, "_navigation_bubble_text", ""))
+
+        # Get current mouse position for return destination
+        try:
+            point = ctypes.wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+            return_x = point.x - self._window.winfo_x() + 20
+            return_y = point.y - self._window.winfo_y() + 20
+        except Exception:
+            return_x, return_y = self._cursor_x, self._cursor_y
+
+        return_start_x = self._cursor_x
+        return_start_y = self._cursor_y
+        ret_distance   = math.hypot(return_x - return_start_x, return_y - return_start_y)
+        ret_duration   = min(max(ret_distance / 800.0, 0.4), 1.0)
+        ret_frames     = int(ret_duration / frame_interval)
+        ret_mid_x      = (return_start_x + return_x) / 2.0
+        ret_mid_y      = (return_start_y + return_y) / 2.0
+        ret_arc_height = min(ret_distance * 0.2, 60.0)
+        ret_control_x  = ret_mid_x
+        ret_control_y  = ret_mid_y - ret_arc_height
+
+        for frame in range(ret_frames + 1):
+            if stop_event.is_set():
+                break
+
+            linear_t  = frame / max(ret_frames, 1)
+            t = linear_t * linear_t * (3.0 - 2.0 * linear_t)
+            one_minus_t = 1.0 - t
+
+            bx = one_minus_t**2 * return_start_x + 2*one_minus_t*t * ret_control_x + t**2 * return_x
+            by = one_minus_t**2 * return_start_y + 2*one_minus_t*t * ret_control_y + t**2 * return_y
+
+            self._cursor_x = int(bx)
+            self._cursor_y = int(by)
+            self._root.after(0, self._redraw)
+            time.sleep(frame_interval)
+
+        # Return to normal following mode
+        self._navigation_mode = "following"
+        self._navigation_bubble_text = ""
+
+    def _stream_nav_bubble(self, phrase: str, stop_event: threading.Event):
+        """Stream navigation bubble text character-by-character (30–60 ms delay)."""
+        self._navigation_bubble_text = ""
+        self._redraw()
+
+        def stream_char(index: int):
+            if stop_event.is_set() or index >= len(phrase):
+                return
+            self._navigation_bubble_text += phrase[index]
+            self._redraw()
+            delay_ms = 40
+            self._root.after(delay_ms, lambda: stream_char(index + 1))
+
+        stream_char(0)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Spinner animation
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _start_spinner_animation(self):
+        self._stop_spinner_animation()
+        self._animate_spinner()
+
+    def _stop_spinner_animation(self):
+        if self._spinner_timer_id is not None:
+            self._root.after_cancel(self._spinner_timer_id)
+            self._spinner_timer_id = None
+
+    def _animate_spinner(self):
+        self._spinner_angle = (self._spinner_angle + 12) % 360
+        self._redraw()
+        self._spinner_timer_id = self._root.after(22, self._animate_spinner)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Canvas drawing
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _redraw(self):
+        """Clear the canvas and draw the current state of the companion cursor."""
+        if self._canvas is None:
+            return
+
+        canvas = self._canvas
+        canvas.delete("all")
+
+        cx, cy = self._cursor_x, self._cursor_y
+        voice_state = self._voice_state
+
+        if voice_state == "listening":
+            self._draw_waveform(canvas, cx, cy)
+        elif voice_state == "processing":
+            self._draw_spinner(canvas, cx, cy)
+        else:
+            # idle or responding — draw the blue triangle
+            self._draw_triangle(canvas, cx, cy)
+
+        # Response text bubble (shown during "responding" state)
+        if voice_state == "responding" and self._response_text:
+            self._draw_speech_bubble(
+                canvas, cx, cy,
+                # Show last 120 characters to avoid overflow
+                self._response_text[-120:],
+            )
+
+        # Navigation bubble (shown when pointing at an element)
+        if self._navigation_bubble_text:
+            self._draw_speech_bubble(canvas, cx, cy, self._navigation_bubble_text)
+
+    def _draw_triangle(self, canvas: tk.Canvas, cx: int, cy: int):
+        """
+        Draw the equilateral triangle cursor at (cx, cy).
+        Matches the Triangle shape in OverlayWindow.swift.
+        """
+        size   = 16
+        height = size * math.sqrt(3.0) / 2.0
+
+        # Rotated -35° like the default Mac cursor angle
+        angle_rad = math.radians(-35)
+
+        def rotate(px, py):
+            rx = px * math.cos(angle_rad) - py * math.sin(angle_rad)
+            ry = px * math.sin(angle_rad) + py * math.cos(angle_rad)
+            return cx + rx, cy + ry
+
+        top_x,   top_y   = rotate(0, -height / 1.5)
+        left_x,  left_y  = rotate(-size / 2, height / 3)
+        right_x, right_y = rotate( size / 2, height / 3)
+
+        # Blue fill with a glow shadow (approximate with larger oval)
+        glow_radius = 10
+        canvas.create_oval(
+            cx - glow_radius, cy - glow_radius,
+            cx + glow_radius, cy + glow_radius,
+            fill="", outline=CURSOR_BLUE, width=6,
+        )
+
+        canvas.create_polygon(
+            top_x, top_y,
+            left_x, left_y,
+            right_x, right_y,
+            fill=CURSOR_BLUE,
+            outline="",
+            smooth=False,
+        )
+
+    def _draw_waveform(self, canvas: tk.Canvas, cx: int, cy: int):
+        """
+        Draw a 5-bar audio waveform centred at (cx, cy).
+        Bar heights react to self._audio_power_level, matching BlueCursorWaveformView.
+        """
+        bar_count   = 5
+        bar_width   = 2
+        bar_spacing = 4
+        profile     = [0.4, 0.7, 1.0, 0.7, 0.4]
+
+        power = max(self._audio_power_level * 2.85, 0.0)
+        power = min(power, 1.0) ** 0.76
+
+        total_width = bar_count * bar_width + (bar_count - 1) * bar_spacing
+        start_x     = cx - total_width // 2
+
+        for i in range(bar_count):
+            bar_height  = 3 + power * 10 * profile[i]
+            bar_left    = start_x + i * (bar_width + bar_spacing)
+            bar_top     = cy - bar_height / 2
+            bar_bottom  = cy + bar_height / 2
+
+            canvas.create_rectangle(
+                bar_left, bar_top,
+                bar_left + bar_width, bar_bottom,
+                fill=CURSOR_BLUE,
+                outline="",
+            )
+
+    def _draw_spinner(self, canvas: tk.Canvas, cx: int, cy: int):
+        """
+        Draw a spinning arc at (cx, cy) — mirrors BlueCursorSpinnerView.
+        """
+        radius = 7
+        start  = self._spinner_angle
+        extent = 252   # 70% of a full circle (0.7 * 360)
+
+        canvas.create_arc(
+            cx - radius, cy - radius,
+            cx + radius, cy + radius,
+            start=start,
+            extent=extent,
+            style=tk.ARC,
+            outline=CURSOR_BLUE,
+            width=2,
+        )
+
+    def _draw_speech_bubble(
+        self,
+        canvas: tk.Canvas,
+        cx: int,
+        cy: int,
+        text: str,
+    ):
+        """
+        Draw a dark speech bubble with the given text, positioned to the
+        right and above (cx, cy) — mirrors the Mac speech bubble layout.
+        """
+        if not text:
+            return
+
+        font          = ("Segoe UI", 10)
+        padding_x     = 8
+        padding_y     = 4
+        bubble_offset_x = 10
+        bubble_offset_y = -40
+
+        # Measure text (approximate: 6.5 px per char, 14 px height for Segoe 10)
+        char_width_estimate = 6.5
+        text_width  = int(len(text) * char_width_estimate)
+        text_height = 14
+
+        bubble_x = cx + bubble_offset_x
+        bubble_y = cy + bubble_offset_y
+
+        rect_left   = bubble_x - padding_x
+        rect_top    = bubble_y - padding_y
+        rect_right  = bubble_x + text_width + padding_x
+        rect_bottom = bubble_y + text_height + padding_y
+
+        # Clamp to screen
+        screen_width = canvas.winfo_width() or 1920
+        if rect_right > screen_width - 10:
+            shift = rect_right - (screen_width - 10)
+            rect_left  -= shift
+            rect_right -= shift
+            bubble_x   -= shift
+
+        canvas.create_rectangle(
+            rect_left, rect_top, rect_right, rect_bottom,
+            fill=BUBBLE_BG_COLOR,
+            outline=CURSOR_BLUE,
+            width=1,
+        )
+        canvas.create_text(
+            bubble_x, bubble_y + text_height // 2,
+            text=text,
+            fill=TEXT_PRIMARY_COLOR,
+            anchor="w",
+            font=font,
+        )
+
+
+def import_random_phrase() -> str:
+    """Return a random pointer phrase (imported lazily to avoid circular deps)."""
+    import random
+    return random.choice(_POINTER_PHRASES)
