@@ -33,14 +33,14 @@ from config import (
     MAX_HISTORY_EXCHANGES,
     COMPANION_SYSTEM_PROMPT,
 )
-from hotkey_monitor    import GlobalPushToTalkMonitor
+from hotkey_monitor import GlobalPushToTalkMonitor
 from dictation_manager import DictationManager
-from whisper_provider  import WhisperProvider
-from screen_capture    import capture_all_monitors
-from gemini_api        import GeminiAPI
-from tts_client        import EdgeTTSClient
-from overlay_window    import OverlayWindow
-from panel_window      import PanelWindow
+from whisper_provider import WhisperProvider
+from screen_capture import capture_all_monitors
+from gemini_api import GeminiAPI
+from tts_client import EdgeTTSClient
+from overlay_window import OverlayWindow
+from panel_window import PanelWindow
 
 
 class CompanionManager:
@@ -74,14 +74,14 @@ class CompanionManager:
 
         # ── UI components ────────────────────────────────────────────────────
         self._overlay = OverlayWindow(root)
-        self._panel   = PanelWindow(root, self)
+        self._panel = PanelWindow(root, self)
 
         # ── API clients ──────────────────────────────────────────────────────
         self._gemini = GeminiAPI(model=self._selected_model)
-        self._tts    = EdgeTTSClient()
+        self._tts = EdgeTTSClient()
 
         # ── Audio pipeline ───────────────────────────────────────────────────
-        self._whisper   = WhisperProvider()
+        self._whisper = WhisperProvider()
         self._dictation = DictationManager(
             on_audio_chunk=self._on_microphone_audio_chunk,
         )
@@ -99,7 +99,9 @@ class CompanionManager:
         self._start_power_level_polling()
 
         print("[Companion] Clicky is running (UI Mode).")
-        print("[Companion] Open the system tray panel and click 'Start Recording' to talk.")
+        print(
+            "[Companion] Open the system tray panel and click 'Start Recording' to talk."
+        )
 
     # ──────────────────────────────────────────────────────────────────────────
     # Public API (called from UI / tray)
@@ -108,7 +110,7 @@ class CompanionManager:
     def set_model(self, model_name: str):
         """Switch Gemini model from the panel picker."""
         self._selected_model = model_name
-        self._gemini.model   = model_name
+        self._gemini.model = model_name
         print(f"[Companion] Model switched to {model_name}")
 
     def show_panel(self):
@@ -133,7 +135,9 @@ class CompanionManager:
         Triple-Ctrl confirmed — update panel status.
         Overlay is NOT shown to avoid 60fps redraw loop freezing the app.
         """
-        self._root.after(0, lambda: self._panel.update_status("Activated — ready to record"))
+        self._root.after(
+            0, lambda: self._panel.update_status("Activated — ready to record")
+        )
         print("[Companion] Activated — hold Ctrl to talk")
 
     def _on_push_to_talk_pressed(self):
@@ -188,7 +192,7 @@ class CompanionManager:
 
             # ── 0. Get audio bytes ───────────────────────────────────────────
             wav_bytes = self._whisper.stop_and_get_wav_bytes()
-            
+
             if not wav_bytes:
                 # Nothing was recorded — return to idle
                 self._root.after(0, lambda: self._set_voice_state("idle"))
@@ -231,8 +235,12 @@ class CompanionManager:
 
             # ── 4. Update conversation history ───────────────────────────────
             spoken_text = pointing_result.spoken_text
-            self._conversation_history.append({"role": "user",      "content": "[Audio Command]"})
-            self._conversation_history.append({"role": "assistant",  "content": spoken_text})
+            self._conversation_history.append(
+                {"role": "user", "content": "[Audio Command]"}
+            )
+            self._conversation_history.append(
+                {"role": "assistant", "content": spoken_text}
+            )
 
             # Cap history
             max_messages = MAX_HISTORY_EXCHANGES * 2
@@ -244,7 +252,9 @@ class CompanionManager:
 
             # ── 5. Speak via edge-tts ────────────────────────────────────────
             if spoken_text.strip():
-                self._root.after(0, lambda: self._set_voice_state("responding", spoken_text))
+                self._root.after(
+                    0, lambda: self._set_voice_state("responding", spoken_text)
+                )
                 self._root.after(0, lambda: self._panel.update_status("Speaking…"))
 
                 def after_tts_completes():
@@ -274,7 +284,7 @@ class CompanionManager:
         Map Gemini's screenshot pixel coordinates to Windows screen coordinates
         and trigger the bezier flight animation.
         """
-        coordinate    = pointing_result.coordinate
+        coordinate = pointing_result.coordinate
         screen_number = pointing_result.screen_number
         element_label = pointing_result.element_label or "element"
 
@@ -292,7 +302,7 @@ class CompanionManager:
         clamped_px_x = max(0, min(screenshot_px_x, target_capture.screenshot_width))
         clamped_px_y = max(0, min(screenshot_px_y, target_capture.screenshot_height))
 
-        scale_x = target_capture.display_width  / target_capture.screenshot_width
+        scale_x = target_capture.display_width / target_capture.screenshot_width
         scale_y = target_capture.display_height / target_capture.screenshot_height
 
         display_local_x = clamped_px_x * scale_x
@@ -301,7 +311,9 @@ class CompanionManager:
         screen_x = int(display_local_x + target_capture.display_left)
         screen_y = int(display_local_y + target_capture.display_top)
 
-        print(f"[Companion] Pointing at '{element_label}' → screen ({screen_x}, {screen_y})")
+        print(
+            f"[Companion] Pointing at '{element_label}' → screen ({screen_x}, {screen_y})"
+        )
 
         self._root.after(
             0,
@@ -323,6 +335,7 @@ class CompanionManager:
 
     def _start_power_level_polling(self):
         """Poll the dictation manager's audio power level every 500 ms (overlay disabled)."""
+
         def poll():
             # Power level is available but overlay waveform is disabled to prevent freezing
             self._root.after(500, poll)

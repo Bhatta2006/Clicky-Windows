@@ -52,8 +52,8 @@ class PointingParseResult:
         element_label: Optional[str],
         screen_number: Optional[int],
     ):
-        self.spoken_text   = spoken_text
-        self.coordinate    = coordinate
+        self.spoken_text = spoken_text
+        self.coordinate = coordinate
         self.element_label = element_label
         self.screen_number = screen_number
 
@@ -74,7 +74,7 @@ class ClaudeAPI:
     def stream_chat(
         self,
         user_transcript: str,
-        screenshots,           # List[ScreenCaptureResult]
+        screenshots,  # List[ScreenCaptureResult]
         conversation_history: List[dict],
         system_prompt: str,
         on_text_chunk: Callable[[str], None],
@@ -99,7 +99,7 @@ class ClaudeAPI:
         )
 
         full_response_text = self._stream_response(request_payload, on_text_chunk)
-        pointing_result    = self.parse_pointing_coordinates(full_response_text)
+        pointing_result = self.parse_pointing_coordinates(full_response_text)
 
         return full_response_text, pointing_result
 
@@ -123,30 +123,38 @@ class ClaudeAPI:
         image_content_blocks = []
         for capture in screenshots:
             b64_image_data = base64.b64encode(capture.jpeg_bytes).decode("utf-8")
-            image_content_blocks.append({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": "image/jpeg",
-                    "data": b64_image_data,
-                },
-            })
-            image_content_blocks.append({
-                "type": "text",
-                "text": capture.label,
-            })
+            image_content_blocks.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": b64_image_data,
+                    },
+                }
+            )
+            image_content_blocks.append(
+                {
+                    "type": "text",
+                    "text": capture.label,
+                }
+            )
 
         # Append the user's spoken transcript
-        image_content_blocks.append({
-            "type": "text",
-            "text": user_transcript,
-        })
+        image_content_blocks.append(
+            {
+                "type": "text",
+                "text": user_transcript,
+            }
+        )
 
         # Build messages array: history + current user turn
-        messages = list(conversation_history) + [{
-            "role": "user",
-            "content": image_content_blocks,
-        }]
+        messages = list(conversation_history) + [
+            {
+                "role": "user",
+                "content": image_content_blocks,
+            }
+        ]
 
         payload_size_estimate = sum(len(c.jpeg_bytes) for c in screenshots)
         print(
@@ -156,11 +164,11 @@ class ClaudeAPI:
         )
 
         return {
-            "model":      self.model,
+            "model": self.model,
             "max_tokens": 1024,
-            "stream":     True,
-            "system":     system_prompt,
-            "messages":   messages,
+            "stream": True,
+            "system": system_prompt,
+            "messages": messages,
         }
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -254,11 +262,11 @@ class ClaudeAPI:
             )
 
         # Strip the tag from the spoken text
-        tag_start    = match.start()
-        spoken_text  = response_text[:tag_start].strip()
+        tag_start = match.start()
+        spoken_text = response_text[:tag_start].strip()
 
-        x            = int(match.group(1))
-        y            = int(match.group(2))
+        x = int(match.group(1))
+        y = int(match.group(2))
         element_label = match.group(3).strip() if match.group(3) else None
         screen_number = int(match.group(4)) if match.group(4) else None
 

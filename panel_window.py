@@ -35,7 +35,7 @@ class PanelWindow:
         root:    tkinter root window.
         manager: CompanionManager — provides set_model() and quit() callbacks.
         """
-        self._root    = root
+        self._root = root
         self._manager = manager
         self._window: tk.Toplevel | None = None
         self._status_label: tk.Label | None = None
@@ -74,16 +74,16 @@ class PanelWindow:
         self._window.configure(bg=PANEL_BG_COLOR)
         self._window.attributes("-topmost", True)
         self._window.resizable(False, False)
-        self._window.overrideredirect(True)    # No title bar — custom chrome
+        self._window.overrideredirect(True)  # No title bar — custom chrome
 
-        panel_width  = 320
+        panel_width = 320
         panel_height = 440
 
         # Position in the bottom-right corner near the system tray
-        screen_width  = self._root.winfo_screenwidth()
+        screen_width = self._root.winfo_screenwidth()
         screen_height = self._root.winfo_screenheight()
-        x_pos = screen_width  - panel_width  - 16
-        y_pos = screen_height - panel_height - 48   # 48 px above taskbar
+        x_pos = screen_width - panel_width - 16
+        y_pos = screen_height - panel_height - 48  # 48 px above taskbar
 
         self._window.geometry(f"{panel_width}x{panel_height}+{x_pos}+{y_pos}")
 
@@ -195,8 +195,22 @@ class PanelWindow:
         self._record_button.pack(fill="x", pady=(6, 0))
 
         # Hover effect
-        self._record_button.bind("<Enter>", lambda _: self._record_button.configure(bg="#3b82f6") if not self._is_recording else None)
-        self._record_button.bind("<Leave>", lambda _: self._record_button.configure(bg=PANEL_ACCENT_COLOR) if not self._is_recording else None)
+        self._record_button.bind(
+            "<Enter>",
+            lambda _: (
+                self._record_button.configure(bg="#3b82f6")
+                if not self._is_recording
+                else None
+            ),
+        )
+        self._record_button.bind(
+            "<Leave>",
+            lambda _: (
+                self._record_button.configure(bg=PANEL_ACCENT_COLOR)
+                if not self._is_recording
+                else None
+            ),
+        )
 
         # ── Status label ──────────────────────────────────────────────────────
         self._status_label = tk.Label(
@@ -229,8 +243,12 @@ class PanelWindow:
         quit_button.pack(pady=16, side="bottom")
 
         # Hover effect on quit button
-        quit_button.bind("<Enter>", lambda _: quit_button.configure(fg=TEXT_PRIMARY_COLOR))
-        quit_button.bind("<Leave>", lambda _: quit_button.configure(fg=TEXT_SECONDARY_COLOR))
+        quit_button.bind(
+            "<Enter>", lambda _: quit_button.configure(fg=TEXT_PRIMARY_COLOR)
+        )
+        quit_button.bind(
+            "<Leave>", lambda _: quit_button.configure(fg=TEXT_SECONDARY_COLOR)
+        )
 
     def toggle_recording(self):
         import threading
@@ -239,9 +257,7 @@ class PanelWindow:
             # Update UI immediately (main thread)
             self._is_recording = True
             self._record_button.configure(
-                text="⏹ Stop Recording", 
-                fg="white",
-                bg="#ef4444"
+                text="⏹ Stop Recording", fg="white", bg="#ef4444"
             )
             self._status_label.configure(text="Starting mic…")
 
@@ -255,9 +271,7 @@ class PanelWindow:
             # Update UI immediately (main thread)
             self._is_recording = False
             self._record_button.configure(
-                text="🔴 Start Recording", 
-                fg=TEXT_PRIMARY_COLOR,
-                bg=PANEL_ACCENT_COLOR
+                text="🔴 Start Recording", fg=TEXT_PRIMARY_COLOR, bg=PANEL_ACCENT_COLOR
             )
             self._status_label.configure(text="Processing…")
 

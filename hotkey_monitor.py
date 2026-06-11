@@ -40,18 +40,18 @@ class GlobalPushToTalkMonitor:
     to control recording.
 
     The keyboard hooks just push events to a queue, and a dedicated worker
-    thread processes them. This ensures the Windows WH_KEYBOARD_LL hook 
+    thread processes them. This ensures the Windows WH_KEYBOARD_LL hook
     returns instantly, completely eliminating any risk of OS freezing.
     """
 
     def __init__(self, on_press, on_release, on_activation=None):
-        self._on_press_callback      = on_press
-        self._on_release_callback    = on_release
+        self._on_press_callback = on_press
+        self._on_release_callback = on_release
         self._on_activation_callback = on_activation
 
-        self._state      = "idle"
+        self._state = "idle"
         self._press_times = []
-        self._state_lock  = threading.Lock()
+        self._state_lock = threading.Lock()
 
         # Event queue to offload hook callbacks
         self._event_queue = queue.Queue()
@@ -79,7 +79,7 @@ class GlobalPushToTalkMonitor:
         if self._worker_thread:
             self._event_queue.put(("quit", 0))
             self._worker_thread.join(timeout=1.0)
-        
+
         keyboard.unhook_all()
         self._cancel_all_timers()
         with self._state_lock:
@@ -152,7 +152,9 @@ class GlobalPushToTalkMonitor:
                 self._on_activation_callback()
 
             self._cancel_hold_check_timer()
-            self._hold_check_timer = threading.Timer(0.2, self._check_if_held_on_activation)
+            self._hold_check_timer = threading.Timer(
+                0.2, self._check_if_held_on_activation
+            )
             self._hold_check_timer.daemon = True
             self._hold_check_timer.start()
 
@@ -196,7 +198,9 @@ class GlobalPushToTalkMonitor:
 
     def _start_deactivation_timer(self):
         self._cancel_deactivation_timer()
-        self._deactivation_timer = threading.Timer(3.0, self._deactivate_due_to_inactivity)
+        self._deactivation_timer = threading.Timer(
+            3.0, self._deactivate_due_to_inactivity
+        )
         self._deactivation_timer.daemon = True
         self._deactivation_timer.start()
 

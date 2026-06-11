@@ -19,7 +19,8 @@ import tkinter as tk
 # is positioned and sized correctly on HiDPI / 4K displays.
 try:
     import ctypes
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PROCESS_PER_MONITOR_DPI_AWARE
+
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
 except Exception:
     pass
 
@@ -40,14 +41,18 @@ def main():
 
     # ── Boot the companion ────────────────────────────────────────────────────
     from companion_manager import CompanionManager
+
     manager = CompanionManager(root)
 
     # ── System tray icon ──────────────────────────────────────────────────────
     # Runs pystray on a daemon thread so it doesn't block the tkinter loop.
     from system_tray import run_system_tray
+
     tray_icon = run_system_tray(manager)
 
-    print("🎯 Clicky: Ready. Triple-click Ctrl to activate, then hold Ctrl to talk. Right-click the tray icon for options.")
+    print(
+        "🎯 Clicky: Ready. Triple-click Ctrl to activate, then hold Ctrl to talk. Right-click the tray icon for options."
+    )
 
     # ── tkinter main loop ─────────────────────────────────────────────────────
     # Drives all root.after() callbacks (overlay redraws, state updates).

@@ -9,3 +9,4 @@ mss
 pywin32
 edge-tts
 faster-whisper
+openrouter

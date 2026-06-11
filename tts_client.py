@@ -37,7 +37,7 @@ class EdgeTTSClient:
     """
 
     def __init__(self):
-        self._playback_lock         = threading.Lock()
+        self._playback_lock = threading.Lock()
         self._current_temp_path: str | None = None
 
     # ──────────────────────────────────────────────────────────────────────────

@@ -32,9 +32,9 @@ from config import (
 )
 
 # Windows GWL constants for SetWindowLong
-_GWL_EXSTYLE         = -20
-_WS_EX_LAYERED       = 0x00080000
-_WS_EX_TRANSPARENT   = 0x00000020
+_GWL_EXSTYLE = -20
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_TRANSPARENT = 0x00000020
 
 # Pointer phrases — same list as Mac's navigationPointerPhrases
 _POINTER_PHRASES = [
@@ -61,7 +61,7 @@ class OverlayWindow:
         self._audio_power_level = 0.0
 
         # Bezier flight animation state
-        self._navigation_mode = "following"   # "following" | "navigating" | "pointing"
+        self._navigation_mode = "following"  # "following" | "navigating" | "pointing"
         self._cursor_x = 200
         self._cursor_y = 200
         self._navigation_bubble_text = ""
@@ -87,7 +87,7 @@ class OverlayWindow:
         self._window = tk.Toplevel(self._root)
         self._window.title("Clicky Overlay")
 
-        screen_width  = self._window.winfo_screenwidth()
+        screen_width = self._window.winfo_screenwidth()
         screen_height = self._window.winfo_screenheight()
 
         # Remove window chrome and position at screen origin
@@ -172,7 +172,9 @@ class OverlayWindow:
         if self._voice_state == "listening":
             self._redraw()
 
-    def animate_point_to(self, target_screen_x: int, target_screen_y: int, label: str = ""):
+    def animate_point_to(
+        self, target_screen_x: int, target_screen_y: int, label: str = ""
+    ):
         """
         Fly the cursor along a parabolic bezier arc to target_screen_x/y.
         Mirrors startNavigatingToElement() → animateBezierFlightArc() in OverlayWindow.swift.
@@ -186,9 +188,9 @@ class OverlayWindow:
         canvas_target_y = target_screen_y - self._window.winfo_y()
 
         # Clamp to overlay bounds with 20 px padding
-        canvas_width  = self._canvas.winfo_width()  or self._window.winfo_screenwidth()
+        canvas_width = self._canvas.winfo_width() or self._window.winfo_screenwidth()
         canvas_height = self._canvas.winfo_height() or self._window.winfo_screenheight()
-        clamped_target_x = max(20, min(canvas_target_x, canvas_width  - 20))
+        clamped_target_x = max(20, min(canvas_target_x, canvas_width - 20))
         clamped_target_y = max(20, min(canvas_target_y, canvas_height - 20))
 
         # Stop any in-progress navigation
@@ -228,7 +230,9 @@ class OverlayWindow:
             self._cursor_tracker_timer_id = None
 
     def _schedule_cursor_update(self):
-        self._cursor_tracker_timer_id = self._root.after(16, self._update_cursor_position)
+        self._cursor_tracker_timer_id = self._root.after(
+            16, self._update_cursor_position
+        )
 
     def _update_cursor_position(self):
         """Poll Windows cursor position and update canvas (~60 fps)."""
@@ -277,27 +281,35 @@ class OverlayWindow:
         # Flight duration scales with distance: 0.6 s minimum, 1.4 s maximum
         flight_duration_seconds = min(max(distance / 800.0, 0.6), 1.4)
         frame_interval = 1.0 / 60.0
-        total_frames   = int(flight_duration_seconds / frame_interval)
+        total_frames = int(flight_duration_seconds / frame_interval)
 
         # Control point: midpoint lifted upward by up to 80 px
         mid_x = (start_x + destination_x) / 2.0
         mid_y = (start_y + destination_y) / 2.0
-        arc_height   = min(distance * 0.2, 80.0)
-        control_x    = mid_x
-        control_y    = mid_y - arc_height
+        arc_height = min(distance * 0.2, 80.0)
+        control_x = mid_x
+        control_y = mid_y - arc_height
 
         # ── Forward flight ──
         for frame in range(total_frames + 1):
             if stop_event.is_set():
                 return
 
-            linear_t  = frame / total_frames
+            linear_t = frame / total_frames
             # Smoothstep easing: 3t² − 2t³
             t = linear_t * linear_t * (3.0 - 2.0 * linear_t)
 
             one_minus_t = 1.0 - t
-            bx = one_minus_t**2 * start_x + 2*one_minus_t*t * control_x + t**2 * destination_x
-            by = one_minus_t**2 * start_y + 2*one_minus_t*t * control_y + t**2 * destination_y
+            bx = (
+                one_minus_t**2 * start_x
+                + 2 * one_minus_t * t * control_x
+                + t**2 * destination_x
+            )
+            by = (
+                one_minus_t**2 * start_y
+                + 2 * one_minus_t * t * control_y
+                + t**2 * destination_y
+            )
 
             self._cursor_x = int(bx)
             self._cursor_y = int(by)
@@ -333,25 +345,33 @@ class OverlayWindow:
 
         return_start_x = self._cursor_x
         return_start_y = self._cursor_y
-        ret_distance   = math.hypot(return_x - return_start_x, return_y - return_start_y)
-        ret_duration   = min(max(ret_distance / 800.0, 0.4), 1.0)
-        ret_frames     = int(ret_duration / frame_interval)
-        ret_mid_x      = (return_start_x + return_x) / 2.0
-        ret_mid_y      = (return_start_y + return_y) / 2.0
+        ret_distance = math.hypot(return_x - return_start_x, return_y - return_start_y)
+        ret_duration = min(max(ret_distance / 800.0, 0.4), 1.0)
+        ret_frames = int(ret_duration / frame_interval)
+        ret_mid_x = (return_start_x + return_x) / 2.0
+        ret_mid_y = (return_start_y + return_y) / 2.0
         ret_arc_height = min(ret_distance * 0.2, 60.0)
-        ret_control_x  = ret_mid_x
-        ret_control_y  = ret_mid_y - ret_arc_height
+        ret_control_x = ret_mid_x
+        ret_control_y = ret_mid_y - ret_arc_height
 
         for frame in range(ret_frames + 1):
             if stop_event.is_set():
                 break
 
-            linear_t  = frame / max(ret_frames, 1)
+            linear_t = frame / max(ret_frames, 1)
             t = linear_t * linear_t * (3.0 - 2.0 * linear_t)
             one_minus_t = 1.0 - t
 
-            bx = one_minus_t**2 * return_start_x + 2*one_minus_t*t * ret_control_x + t**2 * return_x
-            by = one_minus_t**2 * return_start_y + 2*one_minus_t*t * ret_control_y + t**2 * return_y
+            bx = (
+                one_minus_t**2 * return_start_x
+                + 2 * one_minus_t * t * ret_control_x
+                + t**2 * return_x
+            )
+            by = (
+                one_minus_t**2 * return_start_y
+                + 2 * one_minus_t * t * ret_control_y
+                + t**2 * return_y
+            )
 
             self._cursor_x = int(bx)
             self._cursor_y = int(by)
@@ -421,7 +441,9 @@ class OverlayWindow:
         # Response text bubble (shown during "responding" state)
         if voice_state == "responding" and self._response_text:
             self._draw_speech_bubble(
-                canvas, cx, cy,
+                canvas,
+                cx,
+                cy,
                 # Show last 120 characters to avoid overflow
                 self._response_text[-120:],
             )
@@ -435,7 +457,7 @@ class OverlayWindow:
         Draw the equilateral triangle cursor at (cx, cy).
         Matches the Triangle shape in OverlayWindow.swift.
         """
-        size   = 16
+        size = 16
         height = size * math.sqrt(3.0) / 2.0
 
         # Rotated -35° like the default Mac cursor angle
@@ -446,22 +468,29 @@ class OverlayWindow:
             ry = px * math.sin(angle_rad) + py * math.cos(angle_rad)
             return cx + rx, cy + ry
 
-        top_x,   top_y   = rotate(0, -height / 1.5)
-        left_x,  left_y  = rotate(-size / 2, height / 3)
-        right_x, right_y = rotate( size / 2, height / 3)
+        top_x, top_y = rotate(0, -height / 1.5)
+        left_x, left_y = rotate(-size / 2, height / 3)
+        right_x, right_y = rotate(size / 2, height / 3)
 
         # Blue fill with a glow shadow (approximate with larger oval)
         glow_radius = 10
         canvas.create_oval(
-            cx - glow_radius, cy - glow_radius,
-            cx + glow_radius, cy + glow_radius,
-            fill="", outline=CURSOR_BLUE, width=6,
+            cx - glow_radius,
+            cy - glow_radius,
+            cx + glow_radius,
+            cy + glow_radius,
+            fill="",
+            outline=CURSOR_BLUE,
+            width=6,
         )
 
         canvas.create_polygon(
-            top_x, top_y,
-            left_x, left_y,
-            right_x, right_y,
+            top_x,
+            top_y,
+            left_x,
+            left_y,
+            right_x,
+            right_y,
             fill=CURSOR_BLUE,
             outline="",
             smooth=False,
@@ -472,26 +501,28 @@ class OverlayWindow:
         Draw a 5-bar audio waveform centred at (cx, cy).
         Bar heights react to self._audio_power_level, matching BlueCursorWaveformView.
         """
-        bar_count   = 5
-        bar_width   = 2
+        bar_count = 5
+        bar_width = 2
         bar_spacing = 4
-        profile     = [0.4, 0.7, 1.0, 0.7, 0.4]
+        profile = [0.4, 0.7, 1.0, 0.7, 0.4]
 
         power = max(self._audio_power_level * 2.85, 0.0)
         power = min(power, 1.0) ** 0.76
 
         total_width = bar_count * bar_width + (bar_count - 1) * bar_spacing
-        start_x     = cx - total_width // 2
+        start_x = cx - total_width // 2
 
         for i in range(bar_count):
-            bar_height  = 3 + power * 10 * profile[i]
-            bar_left    = start_x + i * (bar_width + bar_spacing)
-            bar_top     = cy - bar_height / 2
-            bar_bottom  = cy + bar_height / 2
+            bar_height = 3 + power * 10 * profile[i]
+            bar_left = start_x + i * (bar_width + bar_spacing)
+            bar_top = cy - bar_height / 2
+            bar_bottom = cy + bar_height / 2
 
             canvas.create_rectangle(
-                bar_left, bar_top,
-                bar_left + bar_width, bar_bottom,
+                bar_left,
+                bar_top,
+                bar_left + bar_width,
+                bar_bottom,
                 fill=CURSOR_BLUE,
                 outline="",
             )
@@ -501,12 +532,14 @@ class OverlayWindow:
         Draw a spinning arc at (cx, cy) — mirrors BlueCursorSpinnerView.
         """
         radius = 7
-        start  = self._spinner_angle
-        extent = 252   # 70% of a full circle (0.7 * 360)
+        start = self._spinner_angle
+        extent = 252  # 70% of a full circle (0.7 * 360)
 
         canvas.create_arc(
-            cx - radius, cy - radius,
-            cx + radius, cy + radius,
+            cx - radius,
+            cy - radius,
+            cx + radius,
+            cy + radius,
             start=start,
             extent=extent,
             style=tk.ARC,
@@ -528,41 +561,45 @@ class OverlayWindow:
         if not text:
             return
 
-        font          = ("Segoe UI", 10)
-        padding_x     = 8
-        padding_y     = 4
+        font = ("Segoe UI", 10)
+        padding_x = 8
+        padding_y = 4
         bubble_offset_x = 10
         bubble_offset_y = -40
 
         # Measure text (approximate: 6.5 px per char, 14 px height for Segoe 10)
         char_width_estimate = 6.5
-        text_width  = int(len(text) * char_width_estimate)
+        text_width = int(len(text) * char_width_estimate)
         text_height = 14
 
         bubble_x = cx + bubble_offset_x
         bubble_y = cy + bubble_offset_y
 
-        rect_left   = bubble_x - padding_x
-        rect_top    = bubble_y - padding_y
-        rect_right  = bubble_x + text_width + padding_x
+        rect_left = bubble_x - padding_x
+        rect_top = bubble_y - padding_y
+        rect_right = bubble_x + text_width + padding_x
         rect_bottom = bubble_y + text_height + padding_y
 
         # Clamp to screen
         screen_width = canvas.winfo_width() or 1920
         if rect_right > screen_width - 10:
             shift = rect_right - (screen_width - 10)
-            rect_left  -= shift
+            rect_left -= shift
             rect_right -= shift
-            bubble_x   -= shift
+            bubble_x -= shift
 
         canvas.create_rectangle(
-            rect_left, rect_top, rect_right, rect_bottom,
+            rect_left,
+            rect_top,
+            rect_right,
+            rect_bottom,
             fill=BUBBLE_BG_COLOR,
             outline=CURSOR_BLUE,
             width=1,
         )
         canvas.create_text(
-            bubble_x, bubble_y + text_height // 2,
+            bubble_x,
+            bubble_y + text_height // 2,
             text=text,
             fill=TEXT_PRIMARY_COLOR,
             anchor="w",
@@ -573,4 +610,5 @@ class OverlayWindow:
 def import_random_phrase() -> str:
     """Return a random pointer phrase (imported lazily to avoid circular deps)."""
     import random
+
     return random.choice(_POINTER_PHRASES)

@@ -29,6 +29,7 @@ from config import (
     FASTER_WHISPER_COMPUTE,
     SAMPLE_RATE,
     AUDIO_CHANNELS,
+    GROQ_API_KEY,
 )
 
 # Ensure the model download directory exists on E: drive
@@ -81,7 +82,7 @@ class WhisperProvider:
 
         raw_pcm = b"".join(audio_chunks)
 
-        if len(raw_pcm) < 3200:   # Less than 100 ms — not worth sending
+        if len(raw_pcm) < 3200:  # Less than 100 ms — not worth sending
             print("[Audio] Audio too short, skipping")
             return b""
 
@@ -102,7 +103,65 @@ class WhisperProvider:
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(AUDIO_CHANNELS)
-            wf.setsampwidth(2)          # 16-bit = 2 bytes
+            wf.setsampwidth(2)  # 16-bit = 2 bytes
             wf.setframerate(SAMPLE_RATE)
             wf.writeframes(pcm_bytes)
         return buf.getvalue()
+
+    def transcribe_wav(self, wav_bytes: bytes) -> str:
+        """
+        Transcribe WAV bytes. Uses Groq API if configured, otherwise falls back to local faster-whisper.
+        """
+        if not wav_bytes:
+            return ""
+
+        if GROQ_API_KEY:
+            import requests
+
+            try:
+                print("[Groq] Transcribing audio via Groq Whisper API...")
+                url = "https://api.groq.com/openai/v1/audio/transcriptions"
+                headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+                files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
+                data = {"model": "whisper-large-v3"}
+
+                response = requests.post(url, headers=headers, files=files, data=data)
+                response.raise_for_status()
+
+                transcript = response.json().get("text", "").strip()
+                print(f"[Groq] Transcription: '{transcript}'")
+                return transcript
+            except Exception as e:
+                print(
+                    f"[Groq] API transcription failed: {e}. Falling back to local Whisper..."
+                )
+
+        if WhisperProvider._model is None:
+            with WhisperProvider._model_lock:
+                if WhisperProvider._model is None:
+                    print(
+                        f"[Whisper] Loading model '{FASTER_WHISPER_MODEL}' on '{FASTER_WHISPER_DEVICE}'..."
+                    )
+                    from faster_whisper import WhisperModel
+
+                    WhisperProvider._model = WhisperModel(
+                        FASTER_WHISPER_MODEL,
+                        device=FASTER_WHISPER_DEVICE,
+                        compute_type=FASTER_WHISPER_COMPUTE,
+                        download_root=FASTER_WHISPER_DOWNLOAD_ROOT,
+                    )
+                    print("[Whisper] Model loaded successfully")
+
+        # Wrap WAV bytes in an in-memory buffer and transcribe
+        audio_file = io.BytesIO(wav_bytes)
+        try:
+            segments, info = WhisperProvider._model.transcribe(audio_file, beam_size=5)
+            text_segments = []
+            for segment in segments:
+                text_segments.append(segment.text)
+            transcript = "".join(text_segments).strip()
+            print(f"[Whisper] Transcription: '{transcript}'")
+            return transcript
+        except Exception as e:
+            print(f"[Whisper] Transcription failed: {e}")
+            raise

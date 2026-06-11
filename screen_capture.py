@@ -30,6 +30,7 @@ from config import SCREENSHOT_MAX_DIMENSION, SCREENSHOT_JPEG_QUALITY
 @dataclass
 class ScreenCaptureResult:
     """Mirrors the CompanionScreenCapture struct in the Mac codebase."""
+
     jpeg_bytes: bytes
     label: str
     is_cursor_screen: bool
@@ -74,7 +75,9 @@ def capture_all_monitors() -> List[ScreenCaptureResult]:
 
             # Encode to JPEG bytes
             jpeg_buffer = io.BytesIO()
-            scaled_image.save(jpeg_buffer, format="JPEG", quality=SCREENSHOT_JPEG_QUALITY)
+            scaled_image.save(
+                jpeg_buffer, format="JPEG", quality=SCREENSHOT_JPEG_QUALITY
+            )
             jpeg_bytes = jpeg_buffer.getvalue()
 
             # Determine if the Windows cursor is on this display
@@ -82,17 +85,19 @@ def capture_all_monitors() -> List[ScreenCaptureResult]:
                 cursor_position, monitor_info
             )
 
-            results.append(ScreenCaptureResult(
-                jpeg_bytes=jpeg_bytes,
-                label="",           # Filled in below after sorting
-                is_cursor_screen=is_cursor_on_this_display,
-                display_width=monitor_info["width"],
-                display_height=monitor_info["height"],
-                display_left=monitor_info["left"],
-                display_top=monitor_info["top"],
-                screenshot_width=scaled_image.width,
-                screenshot_height=scaled_image.height,
-            ))
+            results.append(
+                ScreenCaptureResult(
+                    jpeg_bytes=jpeg_bytes,
+                    label="",  # Filled in below after sorting
+                    is_cursor_screen=is_cursor_on_this_display,
+                    display_width=monitor_info["width"],
+                    display_height=monitor_info["height"],
+                    display_left=monitor_info["left"],
+                    display_top=monitor_info["top"],
+                    screenshot_width=scaled_image.width,
+                    screenshot_height=scaled_image.height,
+                )
+            )
 
     # Sort: cursor screen first (mirrors Mac's sortedDisplays logic)
     results.sort(key=lambda capture: (not capture.is_cursor_screen))
@@ -124,10 +129,12 @@ def capture_all_monitors() -> List[ScreenCaptureResult]:
 # Helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
+
 def _get_cursor_position():
     """Return the current Windows cursor position as (x, y)."""
     try:
         import ctypes
+
         point = ctypes.wintypes.POINT()
         ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
         return (point.x, point.y)
@@ -138,10 +145,10 @@ def _get_cursor_position():
 def _is_point_inside_monitor(point, monitor_info: dict) -> bool:
     """Return True if (x, y) falls within the given mss monitor bounds."""
     x, y = point
-    left   = monitor_info["left"]
-    top    = monitor_info["top"]
-    right  = left + monitor_info["width"]
-    bottom = top  + monitor_info["height"]
+    left = monitor_info["left"]
+    top = monitor_info["top"]
+    right = left + monitor_info["width"]
+    bottom = top + monitor_info["height"]
     return left <= x < right and top <= y < bottom
 
 
@@ -155,10 +162,10 @@ def _resize_to_max_dimension(image: Image.Image, max_dimension: int) -> Image.Im
         return image
 
     if original_width >= original_height:
-        new_width  = max_dimension
+        new_width = max_dimension
         new_height = int(original_height * (max_dimension / original_width))
     else:
         new_height = max_dimension
-        new_width  = int(original_width * (max_dimension / original_height))
+        new_width = int(original_width * (max_dimension / original_height))
 
     return image.resize((new_width, new_height), Image.LANCZOS)

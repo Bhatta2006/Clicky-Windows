@@ -27,6 +27,9 @@ if os.path.exists(_env_path):
 # Option A: Direct API connection (Easiest & fastest for local running on Windows)
 # Paste your Gemini API key here to connect directly to Google's API:
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = "z-ai/glm-5"
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 
 # Option B: Cloudflare Worker proxy
 # If you prefer to proxy requests through Cloudflare, set your Worker base URL here
@@ -37,13 +40,12 @@ WORKER_BASE_URL = None
 # Only /chat is proxied/used now — TTS and STT are local.
 GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_MODEL = GEMINI_MODEL
-AVAILABLE_MODELS = [GEMINI_MODEL]
+AVAILABLE_MODELS = [GEMINI_MODEL, OPENROUTER_MODEL, "z-ai/glm-4.6v"]
 
 if WORKER_BASE_URL and WORKER_BASE_URL.strip():
     WORKER_CHAT_URL = f"{WORKER_BASE_URL.rstrip('/')}/chat"
 else:
     WORKER_CHAT_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:streamGenerateContent?alt=sse&key={GEMINI_API_KEY}"
-
 
 
 # ─── edge-tts Voice ───────────────────────────────────────────────────────────
@@ -56,13 +58,13 @@ else:
 EDGE_TTS_VOICE = "en-US-AriaNeural"
 
 # Speed adjustment for edge-tts: "+0%" = normal, "+10%" = 10% faster
-EDGE_TTS_RATE  = "+0%"
+EDGE_TTS_RATE = "+0%"
 
 # ─── faster-whisper STT ───────────────────────────────────────────────────────
 # Model sizes: tiny.en (~39 MB) | base.en (~74 MB) | small.en (~244 MB)
 # tiny.en is great for short push-to-talk commands on CPU.
 # Change to "base.en" for better accuracy if you have a decent CPU/GPU.
-FASTER_WHISPER_MODEL = "tiny.en"
+FASTER_WHISPER_MODEL = "base.en"
 
 # IMPORTANT: Model files are stored on E: drive — NOT C: drive.
 # The folder is created automatically on first run.
@@ -70,37 +72,37 @@ FASTER_WHISPER_DOWNLOAD_ROOT = r"E:\MacroHard\Clicky Windows\models"
 
 # Whisper compute backend: "cpu" | "cuda" | "auto"
 # Use "cpu" unless you have an NVIDIA GPU with CUDA installed.
-FASTER_WHISPER_DEVICE   = "cpu"
-FASTER_WHISPER_COMPUTE  = "int8"   # int8 is fastest on CPU
+FASTER_WHISPER_DEVICE = "cpu"
+FASTER_WHISPER_COMPUTE = "int8"  # int8 is fastest on CPU
 
 # ─── Audio Pipeline ───────────────────────────────────────────────────────────
-SAMPLE_RATE    = 16_000   # 16 kHz — required by Whisper
-AUDIO_CHANNELS = 1        # Mono
-AUDIO_DTYPE    = "int16"  # PCM 16-bit signed, little-endian
-AUDIO_BLOCKSIZE = 1_600   # 100 ms chunks per callback
+SAMPLE_RATE = 16_000  # 16 kHz — required by Whisper
+AUDIO_CHANNELS = 1  # Mono
+AUDIO_DTYPE = "int16"  # PCM 16-bit signed, little-endian
+AUDIO_BLOCKSIZE = 1_600  # 100 ms chunks per callback
 
 # ─── Triple-Click Ctrl Hotkey ─────────────────────────────────────────────────
 # New activation: press Ctrl 3 times within TRIPLE_CLICK_WINDOW_MS milliseconds.
 # Then HOLD Ctrl to record. Release Ctrl to process.
-PTT_KEY                 = "ctrl"
-TRIPLE_CLICK_COUNT      = 3
-TRIPLE_CLICK_WINDOW_MS  = 600   # 600 ms window to land all 3 presses
+PTT_KEY = "ctrl"
+TRIPLE_CLICK_COUNT = 3
+TRIPLE_CLICK_WINDOW_MS = 600  # 600 ms window to land all 3 presses
 
 # ─── Conversation History ─────────────────────────────────────────────────────
-MAX_HISTORY_EXCHANGES = 10   # Keep last N user/assistant pairs
+MAX_HISTORY_EXCHANGES = 10  # Keep last N user/assistant pairs
 
 # ─── Screen Capture ───────────────────────────────────────────────────────────
-SCREENSHOT_MAX_DIMENSION = 1_280   # Long edge of screenshot (pixels)
-SCREENSHOT_JPEG_QUALITY  = 85      # JPEG compression quality 1–95
+SCREENSHOT_MAX_DIMENSION = 1_280  # Long edge of screenshot (pixels)
+SCREENSHOT_JPEG_QUALITY = 85  # JPEG compression quality 1–95
 
 # ─── Overlay UI ───────────────────────────────────────────────────────────────
-CURSOR_BLUE           = "#3b82f6"    # Blue cursor triangle colour
-OVERLAY_BG_COLOR      = "#000001"   # Near-black used as the transparent key colour
-PANEL_BG_COLOR        = "#0f172a"   # Dark panel background
-PANEL_ACCENT_COLOR    = "#1e3a5f"   # Slightly lighter panel section
-TEXT_PRIMARY_COLOR    = "#f1f5f9"   # Almost-white primary text
-TEXT_SECONDARY_COLOR  = "#94a3b8"   # Muted slate secondary text
-BUBBLE_BG_COLOR       = "#1e293b"   # Speech bubble background
+CURSOR_BLUE = "#3b82f6"  # Blue cursor triangle colour
+OVERLAY_BG_COLOR = "#000001"  # Near-black used as the transparent key colour
+PANEL_BG_COLOR = "#0f172a"  # Dark panel background
+PANEL_ACCENT_COLOR = "#1e3a5f"  # Slightly lighter panel section
+TEXT_PRIMARY_COLOR = "#f1f5f9"  # Almost-white primary text
+TEXT_SECONDARY_COLOR = "#94a3b8"  # Muted slate secondary text
+BUBBLE_BG_COLOR = "#1e293b"  # Speech bubble background
 
 # ─── Companion system prompt ──────────────────────────────────────────────────
 COMPANION_SYSTEM_PROMPT = """

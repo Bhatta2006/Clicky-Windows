@@ -22,7 +22,7 @@ def _create_clicky_tray_icon() -> Image.Image:
     """
     icon_size = 64
     image = Image.new("RGBA", (icon_size, icon_size), (0, 0, 0, 0))
-    draw  = ImageDraw.Draw(image)
+    draw = ImageDraw.Draw(image)
 
     # Parse hex colour to RGB tuple
     r = int(CURSOR_BLUE[1:3], 16)

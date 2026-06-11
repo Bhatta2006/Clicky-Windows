@@ -17,7 +17,7 @@ import threading
 import pygame
 import requests
 
-from config import WORKER_TTS_URL, TTS_MODEL_ID, TTS_STABILITY, TTS_SIMILARITY_BOOST 
+from config import WORKER_TTS_URL, TTS_MODEL_ID, TTS_STABILITY, TTS_SIMILARITY_BOOST
 
 # Initialise pygame mixer once at module load
 pygame.mixer.init()
