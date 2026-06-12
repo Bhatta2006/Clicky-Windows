@@ -77,6 +77,12 @@ class OverlayWindow:
         self._cursor_tracker_timer_id = None
         self._spinner_timer_id = None
 
+        # Phase 3 — persistent drawing state
+        # PhotoImage references must be kept alive to prevent garbage collection
+        self._graph_photos: list = []
+        # Pending bounding-box auto-clear timer id
+        self._bbox_clear_timer_id = None
+
         self._build_window()
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -486,13 +492,21 @@ class OverlayWindow:
     # Canvas drawing
     # ──────────────────────────────────────────────────────────────────────────
 
+    # Tags used exclusively by the cursor/bubble drawing layer (cleared every frame)
+    _CURSOR_TAGS = ("cursor_layer",)
+
     def _redraw(self):
-        """Clear the canvas and draw the current state of the companion cursor."""
+        """Redraw the cursor / bubble layer without touching persistent Phase 3 drawings.
+
+        The cursor layer uses the tag ``cursor_layer`` so we can clear just those
+        items each frame.  Persistent drawings (bbox, graph_overlay, map_route,
+        annotation) keep their own tags and survive across redraws.
+        """
         if self._canvas is None:
             return
 
         canvas = self._canvas
-        canvas.delete("all")
+        canvas.delete("cursor_layer")
 
         cx, cy = self._cursor_x, self._cursor_y
         voice_state = self._voice_state
@@ -549,6 +563,7 @@ class OverlayWindow:
             fill="",
             outline=CURSOR_BLUE,
             width=6,
+            tags="cursor_layer",
         )
 
         canvas.create_polygon(
@@ -561,6 +576,7 @@ class OverlayWindow:
             fill=CURSOR_BLUE,
             outline="",
             smooth=False,
+            tags="cursor_layer",
         )
 
     def _draw_waveform(self, canvas: tk.Canvas, cx: int, cy: int):
@@ -592,6 +608,7 @@ class OverlayWindow:
                 bar_bottom,
                 fill=CURSOR_BLUE,
                 outline="",
+                tags="cursor_layer",
             )
 
     def _draw_spinner(self, canvas: tk.Canvas, cx: int, cy: int):
@@ -612,6 +629,7 @@ class OverlayWindow:
             style=tk.ARC,
             outline=CURSOR_BLUE,
             width=2,
+            tags="cursor_layer",
         )
 
     def _draw_speech_bubble(
@@ -663,6 +681,7 @@ class OverlayWindow:
             fill=BUBBLE_BG_COLOR,
             outline=CURSOR_BLUE,
             width=1,
+            tags="cursor_layer",
         )
         canvas.create_text(
             bubble_x,
@@ -671,7 +690,341 @@ class OverlayWindow:
             fill=TEXT_PRIMARY_COLOR,
             anchor="w",
             font=font,
+            tags="cursor_layer",
         )
+
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Phase 3 — Bounding boxes
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def draw_bounding_box(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        label: str = "",
+        color: str = "#3b82f6",
+        auto_clear_ms: int = 5000,
+    ) -> None:
+        """
+        Draw a glowing labelled bounding box on the overlay.
+
+        Uses stipple for the fill since tkinter Canvas does not support true
+        RGBA transparency.  Auto-clears after *auto_clear_ms* milliseconds.
+        """
+        if self._canvas is None:
+            return
+
+        canvas = self._canvas
+
+        # Outer glow — large stipple rectangle gives a soft halo effect
+        canvas.create_rectangle(
+            x1 - 2, y1 - 2, x2 + 2, y2 + 2,
+            outline=color,
+            width=1,
+            stipple="gray25",
+            fill=color,
+            tags="bbox",
+        )
+        # Sharp inner border with hollow fill so content stays visible
+        canvas.create_rectangle(
+            x1, y1, x2, y2,
+            outline=color,
+            width=2,
+            fill="",
+            tags="bbox",
+        )
+
+        # Label chip above the box
+        if label:
+            chip_w = len(label) * 8 + 12
+            chip_h = 20
+            canvas.create_rectangle(
+                x1, y1 - chip_h, x1 + chip_w, y1,
+                fill=color,
+                outline="",
+                tags="bbox",
+            )
+            canvas.create_text(
+                x1 + 6, y1 - chip_h // 2,
+                text=label,
+                fill="white",
+                font=("Segoe UI", 9, "bold"),
+                anchor="w",
+                tags="bbox",
+            )
+
+        # Schedule auto-clear
+        if self._bbox_clear_timer_id is not None:
+            self._root.after_cancel(self._bbox_clear_timer_id)
+        self._bbox_clear_timer_id = self._root.after(
+            auto_clear_ms, self.clear_bounding_boxes
+        )
+
+    def clear_bounding_boxes(self) -> None:
+        """Remove all bounding box drawings from the overlay."""
+        if self._canvas is not None:
+            self._canvas.delete("bbox")
+        self._bbox_clear_timer_id = None
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Phase 3 — Graph / image overlay
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def display_image_on_overlay(
+        self,
+        image_path: str,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> None:
+        """
+        Load a PNG from *image_path* and pin it on the overlay canvas.
+
+        A dismiss (✕) button is drawn in the top-right corner of the image.
+        Clicking anywhere on the image or the button clears all graph overlays.
+        """
+        if self._canvas is None:
+            return
+
+        try:
+            from PIL import Image, ImageTk
+            import os
+
+            img = Image.open(image_path)
+            photo = ImageTk.PhotoImage(img)
+
+            screen_w = self._window.winfo_screenwidth()
+            screen_h = self._window.winfo_screenheight()
+            px = x if x is not None else (screen_w - img.width) // 2
+            py = y if y is not None else (screen_h - img.height) // 2
+
+            # Keep reference alive so GC doesn't collect the image
+            self._graph_photos.append(photo)
+
+            canvas = self._canvas
+            canvas.create_image(
+                px, py, image=photo, anchor="nw", tags="graph_overlay"
+            )
+
+            # Dismiss button
+            btn_x = px + img.width - 30
+            btn_y = py
+            canvas.create_rectangle(
+                btn_x, btn_y, btn_x + 30, btn_y + 24,
+                fill="#ef4444",
+                outline="",
+                tags="graph_overlay",
+            )
+            canvas.create_text(
+                btn_x + 15, btn_y + 12,
+                text="✕",
+                fill="white",
+                font=("Segoe UI", 10, "bold"),
+                tags="graph_overlay",
+            )
+            canvas.tag_bind(
+                "graph_overlay", "<Button-1>", lambda _e: self.clear_graphs()
+            )
+
+            # Clean up the temp file after loading
+            try:
+                os.unlink(image_path)
+            except OSError:
+                pass
+
+        except Exception as err:
+            print(f"[Overlay] display_image_on_overlay failed: {err}")
+
+    def clear_graphs(self) -> None:
+        """Remove all graph/image overlays from the canvas."""
+        if self._canvas is not None:
+            self._canvas.delete("graph_overlay")
+        self._graph_photos.clear()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Phase 3 — Map route drawing
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def draw_route(
+        self,
+        waypoints: list[tuple[int, int]],
+        color: str = "#3b82f6",
+    ) -> None:
+        """
+        Draw a route polyline on the overlay.
+
+        Parameters
+        ----------
+        waypoints: List of (px, py) screen pixel coordinates.
+        color:     Hex colour for the route line.
+        """
+        if self._canvas is None or len(waypoints) < 2:
+            return
+
+        canvas = self._canvas
+
+        # Outer glow — wider stippled line
+        for i in range(len(waypoints) - 1):
+            ax, ay = waypoints[i]
+            bx, by = waypoints[i + 1]
+            canvas.create_line(
+                ax, ay, bx, by,
+                fill=color,
+                width=6,
+                smooth=True,
+                stipple="gray50",
+                tags="map_route",
+            )
+
+        # Core white line on top
+        flat_coords = [coord for point in waypoints for coord in point]
+        canvas.create_line(
+            *flat_coords,
+            fill="white",
+            width=2,
+            smooth=True,
+            tags="map_route",
+        )
+
+        # Origin dot (green)
+        ox, oy = waypoints[0]
+        canvas.create_oval(
+            ox - 7, oy - 7, ox + 7, oy + 7,
+            fill="#22c55e",
+            outline="white",
+            width=2,
+            tags="map_route",
+        )
+
+        # Destination dot (red)
+        dx, dy = waypoints[-1]
+        canvas.create_oval(
+            dx - 7, dy - 7, dx + 7, dy + 7,
+            fill="#ef4444",
+            outline="white",
+            width=2,
+            tags="map_route",
+        )
+
+    def clear_route(self) -> None:
+        """Remove the route polyline from the canvas."""
+        if self._canvas is not None:
+            self._canvas.delete("map_route")
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Phase 3 — Freehand annotations
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def draw_circle(
+        self,
+        cx: int,
+        cy: int,
+        radius: int,
+        color: str = "#f59e0b",
+        label: str = "",
+    ) -> None:
+        """Draw a circle annotation on the overlay."""
+        if self._canvas is None:
+            return
+        canvas = self._canvas
+        canvas.create_oval(
+            cx - radius, cy - radius, cx + radius, cy + radius,
+            outline=color,
+            width=3,
+            tags="annotation",
+        )
+        if label:
+            canvas.create_text(
+                cx, cy - radius - 14,
+                text=label,
+                fill=color,
+                font=("Segoe UI", 10, "bold"),
+                tags="annotation",
+            )
+
+    def draw_arrow(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        color: str = "#f59e0b",
+        label: str = "",
+    ) -> None:
+        """Draw an arrow annotation on the overlay."""
+        if self._canvas is None:
+            return
+        canvas = self._canvas
+        canvas.create_line(
+            x1, y1, x2, y2,
+            fill=color,
+            width=3,
+            arrow=tk.LAST,
+            arrowshape=(12, 14, 5),
+            tags="annotation",
+        )
+        if label:
+            canvas.create_text(
+                (x1 + x2) // 2 + 5, (y1 + y2) // 2 - 12,
+                text=label,
+                fill=color,
+                font=("Segoe UI", 9, "bold"),
+                tags="annotation",
+            )
+
+    def draw_highlight(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        color: str = "#fde047",
+    ) -> None:
+        """Draw a semi-transparent highlight bar using stipple pattern."""
+        if self._canvas is None:
+            return
+        self._canvas.create_rectangle(
+            x1, y1, x2, y2,
+            fill=color,
+            outline="",
+            stipple="gray50",
+            tags="annotation",
+        )
+
+    def draw_line(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        color: str = "#f59e0b",
+        label: str = "",
+    ) -> None:
+        """Draw a straight line annotation on the overlay."""
+        if self._canvas is None:
+            return
+        canvas = self._canvas
+        canvas.create_line(
+            x1, y1, x2, y2,
+            fill=color,
+            width=2,
+            tags="annotation",
+        )
+        if label:
+            canvas.create_text(
+                (x1 + x2) // 2 + 5, (y1 + y2) // 2 - 10,
+                text=label,
+                fill=color,
+                font=("Segoe UI", 9, "bold"),
+                tags="annotation",
+            )
+
+    def clear_annotations(self) -> None:
+        """Remove all freehand annotation drawings from the overlay."""
+        if self._canvas is not None:
+            self._canvas.delete("annotation")
 
 
 def import_random_phrase() -> str:

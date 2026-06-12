@@ -25,6 +25,12 @@ import mss
 from PIL import Image
 
 from config import SCREENSHOT_MAX_DIMENSION, SCREENSHOT_JPEG_QUALITY
+from core.dpi_utils import get_dpi_scale
+
+# Detect DPI scale once at module load time so it is consistent for the
+# entire session.  If the user changes display scaling mid-session they'll
+# need to restart the application.
+_DPI_SCALE: float = get_dpi_scale()
 
 
 @dataclass
@@ -68,6 +74,16 @@ def capture_all_monitors() -> List[ScreenCaptureResult]:
                 "raw",
                 "BGRX",
             )
+
+            # Downscale to logical resolution so that the AI's coordinate
+            # outputs already live in the same space as pyautogui and tkinter.
+            # At 100 % scaling _DPI_SCALE == 1.0 and the image is unchanged.
+            if _DPI_SCALE != 1.0:
+                logical_w = int(pil_image.width / _DPI_SCALE)
+                logical_h = int(pil_image.height / _DPI_SCALE)
+                pil_image = pil_image.resize(
+                    (logical_w, logical_h), Image.LANCZOS
+                )
 
             # Scale down so the longer edge is at most SCREENSHOT_MAX_DIMENSION,
             # preserving aspect ratio — identical to the Mac configuration logic.

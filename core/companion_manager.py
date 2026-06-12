@@ -38,9 +38,32 @@ from core.dictation_manager import DictationManager
 from providers.whisper_provider import WhisperProvider
 from core.screen_capture import capture_all_monitors
 from providers.gemini_api import GeminiAPI
-from providers.tts_client import EdgeTTSClient
+from providers.tts_client import SarvamTTSClient
 from ui.overlay_window import OverlayWindow
 from ui.floating_mic import FloatingMic
+
+# Phase 3 subsystems (imported lazily-safe — missing packages degrade gracefully)
+try:
+    from core.clicker import Clicker as _Clicker
+except ImportError:
+    _Clicker = None  # type: ignore[assignment,misc]
+
+try:
+    from core.ui_locator import UILocator as _UILocator
+except ImportError:
+    _UILocator = None  # type: ignore[assignment,misc]
+
+try:
+    from core.graph_renderer import GraphRenderer as _GraphRenderer
+except ImportError:
+    _GraphRenderer = None  # type: ignore[assignment,misc]
+
+try:
+    from core.map_router import MapRouter as _MapRouter
+except ImportError:
+    _MapRouter = None  # type: ignore[assignment,misc]
+
+from core.tag_router import TagRouter
 
 
 class CompanionManager:
@@ -79,13 +102,35 @@ class CompanionManager:
 
         # ── API clients ──────────────────────────────────────────────────────
         self._gemini = GeminiAPI(model=self._selected_model)
-        self._tts = EdgeTTSClient()
+        self._tts = SarvamTTSClient()
 
         # ── Audio pipeline ───────────────────────────────────────────────────
         self._whisper = WhisperProvider()
         self._dictation = DictationManager(
             on_audio_chunk=self._on_microphone_audio_chunk,
         )
+
+        # ── Phase 3 subsystems ───────────────────────────────────────────────
+        clicker = _Clicker() if _Clicker is not None else None
+        ui_locator = _UILocator() if _UILocator is not None else None
+        graph_renderer = _GraphRenderer() if _GraphRenderer is not None else None
+        map_router = _MapRouter() if _MapRouter is not None else None
+
+        self._tag_router = TagRouter(
+            root=root,
+            overlay=self._overlay,
+            clicker=clicker,
+            ui_locator=ui_locator,
+            graph_renderer=graph_renderer,
+            map_router=map_router,
+        )
+
+        if clicker is None:
+            print("[Companion] pyautogui not installed — clicking disabled.")
+        if ui_locator is None:
+            print("[Companion] pywinauto not installed — element lookup disabled.")
+        if graph_renderer is None:
+            print("[Companion] matplotlib not installed — graph drawing disabled.")
 
         # ── Global push-to-talk hotkey (triple-Ctrl) ─────────────────────────
         # DISABLED FOR NOW: Using UI button on PanelWindow instead to prevent OS freezing.
@@ -208,12 +253,56 @@ class CompanionManager:
                 return
 
             # ── 2. Stream Gemini response ────────────────────────────────────
+            class TTSChunker:
+                """Buffers streaming text, strips [TAGS], and flushes sentences to TTS."""
+                def __init__(self, tts_client):
+                    self.tts = tts_client
+                    self.last_len = 0
+                    self.buffer = ""
+                    self.in_tag = False
+
+                def on_accumulated_text(self, text: str):
+                    delta = text[self.last_len:]
+                    self.last_len = len(text)
+                    
+                    for char in delta:
+                        if char == '[':
+                            self.in_tag = True
+                        elif char == ']' and self.in_tag:
+                            self.in_tag = False
+                            continue
+                        elif self.in_tag:
+                            continue
+                        
+                        self.buffer += char
+                        
+                        if char in (' ', '\n') and len(self.buffer) >= 2:
+                            # If ends with punctuation + space
+                            if self.buffer[-2] in ('.', '?', '!'):
+                                word_count = len(self.buffer.strip().split())
+                                if word_count >= 8:
+                                    self.flush()
+                            # Word count fallback
+                            elif len(self.buffer.strip().split()) >= 20:
+                                self.flush()
+
+                def flush(self, on_done=None):
+                    text_to_speak = self.buffer.strip()
+                    self.buffer = ""
+                    if text_to_speak:
+                        self.tts.enqueue_sentence(text_to_speak, on_done=on_done)
+                    else:
+                        if on_done:
+                            on_done()
+
+            chunker = TTSChunker(self._tts)
+
             full_response_text, pointing_result = self._gemini.stream_chat(
                 audio_wav_bytes=wav_bytes,
                 screenshots=screenshots,
                 conversation_history=self._conversation_history,
                 system_prompt=COMPANION_SYSTEM_PROMPT,
-                on_text_chunk=lambda _: None,
+                on_text_chunk=lambda text: chunker.on_accumulated_text(text) if not cancel_event.is_set() else None,
             )
 
             if cancel_event.is_set():
@@ -228,6 +317,9 @@ class CompanionManager:
 
             if pointing_result.coordinate is not None:
                 self._handle_element_pointing(pointing_result, screenshots)
+
+            # ── 3b. Process Phase 3 action tags in the full response ─────────
+            self._tag_router.process(full_response_text)
 
             # ── 4. Update conversation history ───────────────────────────────
             spoken_text = pointing_result.spoken_text
@@ -259,8 +351,9 @@ class CompanionManager:
                         self._root.after(0, lambda: self._panel.update_status("Ready"))
                         self._root.after(1500, self._overlay.hide)
 
-                self._tts.speak(spoken_text, on_done=after_tts_completes)
+                chunker.flush(on_done=after_tts_completes)
             else:
+                chunker.flush()
                 self._root.after(0, lambda: self._set_voice_state("idle"))
                 self._root.after(0, lambda: self._panel.update_status("Ready"))
                 self._root.after(1500, self._overlay.hide)
@@ -298,12 +391,20 @@ class CompanionManager:
         clamped_norm_x = max(0, min(norm_x, 1000))
         clamped_norm_y = max(0, min(norm_y, 1000))
 
-        # We treat the coordinate from Gemini as a 0-1000 normalized point
-        display_local_x = (clamped_norm_x / 1000.0) * target_capture.display_width
-        display_local_y = (clamped_norm_y / 1000.0) * target_capture.display_height
+        from core.dpi_utils import get_dpi_scale
+        dpi_scale = get_dpi_scale()
+        
+        logical_width = target_capture.display_width / dpi_scale
+        logical_height = target_capture.display_height / dpi_scale
+        logical_left = target_capture.display_left / dpi_scale
+        logical_top = target_capture.display_top / dpi_scale
 
-        screen_x = int(display_local_x + target_capture.display_left)
-        screen_y = int(display_local_y + target_capture.display_top)
+        # We treat the coordinate from Gemini as a 0-1000 normalized point
+        display_local_x = (clamped_norm_x / 1000.0) * logical_width
+        display_local_y = (clamped_norm_y / 1000.0) * logical_height
+
+        screen_x = int(display_local_x + logical_left)
+        screen_y = int(display_local_y + logical_top)
 
         print(
             f"[Companion] Pointing at '{element_label}' → screen ({screen_x}, {screen_y})"

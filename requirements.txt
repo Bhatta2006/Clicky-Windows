@@ -10,3 +10,8 @@ pywin32
 edge-tts
 faster-whisper
 openrouter
+
+# Phase 3 — Advanced Interaction Features
+pyautogui
+pywinauto
+matplotlib
