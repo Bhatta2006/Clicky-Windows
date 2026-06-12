@@ -269,7 +269,7 @@ class OverlayWindow:
 
     def _schedule_cursor_update(self):
         self._cursor_tracker_timer_id = self._root.after(
-            16, self._update_cursor_position
+            33, self._update_cursor_position  # 30fps is enough for cursor follow
         )
 
     def _update_cursor_position(self):
@@ -374,15 +374,13 @@ class OverlayWindow:
             self._cursor_x = int(bx)
             self._cursor_y = int(by)
             
-            # Move the actual Windows mouse cursor
-            screen_x = self._cursor_x + self._window.winfo_x()
-            screen_y = self._cursor_y + self._window.winfo_y()
-            try:
-                ctypes.windll.user32.SetCursorPos(screen_x, screen_y)
-            except Exception:
-                pass
-                
-            self._root.after(0, self._redraw)
+            sx = self._cursor_x + self._window.winfo_x()
+            sy = self._cursor_y + self._window.winfo_y()
+            # Schedule both SetCursorPos AND redraw on the main thread together
+            self._root.after(16, lambda x=sx, y=sy: (
+                ctypes.windll.user32.SetCursorPos(x, y),
+                self._redraw(),
+            ))
             time.sleep(frame_interval)
 
         if stop_event.is_set():
@@ -455,15 +453,13 @@ class OverlayWindow:
             self._cursor_x = int(bx)
             self._cursor_y = int(by)
             
-            # Move the actual Windows mouse cursor
-            screen_x = self._cursor_x + self._window.winfo_x()
-            screen_y = self._cursor_y + self._window.winfo_y()
-            try:
-                ctypes.windll.user32.SetCursorPos(screen_x, screen_y)
-            except Exception:
-                pass
-                
-            self._root.after(0, self._redraw)
+            sx = self._cursor_x + self._window.winfo_x()
+            sy = self._cursor_y + self._window.winfo_y()
+            # Schedule both SetCursorPos AND redraw on the main thread together
+            self._root.after(16, lambda x=sx, y=sy: (
+                ctypes.windll.user32.SetCursorPos(x, y),
+                self._redraw(),
+            ))
             time.sleep(frame_interval)
 
         # Return to normal following mode
@@ -518,6 +514,13 @@ class OverlayWindow:
         annotation) keep their own tags and survive across redraws.
         """
         if self._canvas is None:
+            return
+            
+        # Don't redraw if the overlay window is not visible — saves tkinter event loop capacity
+        try:
+            if not self._window or not self._window.winfo_viewable():
+                return
+        except Exception:
             return
 
         canvas = self._canvas

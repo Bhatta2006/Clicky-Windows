@@ -16,6 +16,7 @@ import requests
 import pygame
 
 # Initialise pygame mixer once at module load
+pygame.mixer.pre_init(frequency=22050, size=-16, channels=1, buffer=2048)
 pygame.mixer.init()
 
 SARVAM_API_KEY = "sk_lqra7339_CB4HFJ8sOlr9wEkFIEuVRLrZ"
@@ -164,6 +165,8 @@ class SarvamTTSClient:
 
     def _play_audio(self, mp3_path: str, on_done):
         """Load and play the MP3, then clean up."""
+        import time as _time
+
         with self._playback_lock:
             self._current_temp_path = mp3_path
 
@@ -171,9 +174,11 @@ class SarvamTTSClient:
             pygame.mixer.music.load(mp3_path)
             pygame.mixer.music.play()
 
-            # Poll until playback finishes
+            # Use a tight-enough sleep instead of pygame.time.wait to avoid
+            # SDL timer interference with the Win32 message queue.
+            # Check every 100ms — fine-grained enough, but not hammering the GIL.
             while pygame.mixer.music.get_busy():
-                pygame.time.wait(50)
+                _time.sleep(0.1)
         finally:
             self._cleanup_temp_file()
             if on_done:

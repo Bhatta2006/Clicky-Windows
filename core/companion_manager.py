@@ -313,7 +313,7 @@ class CompanionManager:
             # ── 3. Show overlay and handle [POINT:x,y:label:screenN] ─────────
             # Overlay is safe to show NOW because recording has stopped
             # (no audio callbacks competing for the GIL)
-            self._root.after(0, self._overlay.show)
+            self._root.after(200, self._overlay.show)
 
             if pointing_result.coordinate is not None:
                 self._handle_element_pointing(pointing_result, screenshots)
