@@ -67,6 +67,9 @@ class OverlayWindow:
         self._cursor_y = 200
         self._navigation_bubble_text = ""
         self._nav_animation_stop_event = threading.Event()
+        
+        self._DRAW_OFFSET_X = 20
+        self._DRAW_OFFSET_Y = 20
 
         # Spinner animation angle
         self._spinner_angle = 0
@@ -282,9 +285,9 @@ class OverlayWindow:
             # Convert screen coords to overlay-local coords
             overlay_x = point.x - self._window.winfo_x()
             overlay_y = point.y - self._window.winfo_y()
-            # Offset so the cursor tip aligns correctly (mirrors Mac +35, +25 offset)
-            self._cursor_x = overlay_x + 20
-            self._cursor_y = overlay_y + 20
+            # Store TRUE logical position — no visual offset here
+            self._cursor_x = overlay_x
+            self._cursor_y = overlay_y
         except Exception:
             pass
 
@@ -294,6 +297,17 @@ class OverlayWindow:
     # ──────────────────────────────────────────────────────────────────────────
     # Bezier arc flight (mirrors animateBezierFlightArc in Swift)
     # ──────────────────────────────────────────────────────────────────────────
+
+    def pause_navigation(self) -> None:
+        """
+        Stop any bezier flight and freeze the cursor in place.
+        Call this before programmatic clicks so pyautogui.moveTo is
+        the only thing moving the OS cursor.
+        """
+        self._nav_animation_stop_event.set()
+        self._nav_animation_stop_event = threading.Event()
+        self._navigation_mode = "following"
+        self._navigation_bubble_text = ""
 
     def _run_bezier_flight(
         self,
@@ -308,6 +322,7 @@ class OverlayWindow:
 
         Runs entirely on a daemon thread. Schedules redraws via root.after().
         """
+        print(f"[Overlay] Animating cursor flight to ({destination_x}, {destination_y}) for '{label}'")
         start_x = self._cursor_x
         start_y = self._cursor_y
 
@@ -538,6 +553,10 @@ class OverlayWindow:
         Draw the equilateral triangle cursor at (cx, cy).
         Matches the Triangle shape in OverlayWindow.swift.
         """
+        # Apply visual offset so the triangle TIP sits on the logical cursor position
+        cx = cx + self._DRAW_OFFSET_X
+        cy = cy + self._DRAW_OFFSET_Y
+
         size = 16
         height = size * math.sqrt(3.0) / 2.0
 
@@ -698,6 +717,12 @@ class OverlayWindow:
     # Phase 3 — Bounding boxes
     # ──────────────────────────────────────────────────────────────────────────
 
+    def _cancel_bbox_clear(self):
+        """Helper to cancel any pending auto-clears."""
+        if self._bbox_clear_timer_id is not None:
+            self._root.after_cancel(self._bbox_clear_timer_id)
+            self._bbox_clear_timer_id = None
+
     def draw_bounding_box(
         self,
         x1: int,
@@ -714,6 +739,7 @@ class OverlayWindow:
         Uses stipple for the fill since tkinter Canvas does not support true
         RGBA transparency.  Auto-clears after *auto_clear_ms* milliseconds.
         """
+        print(f"[Overlay] Drawing bounding box at ({x1}, {y1})-({x2}, {y2}) label='{label}'")
         if self._canvas is None:
             return
 
@@ -757,8 +783,7 @@ class OverlayWindow:
             )
 
         # Schedule auto-clear
-        if self._bbox_clear_timer_id is not None:
-            self._root.after_cancel(self._bbox_clear_timer_id)
+        self._cancel_bbox_clear()
         self._bbox_clear_timer_id = self._root.after(
             auto_clear_ms, self.clear_bounding_boxes
         )
@@ -922,10 +947,12 @@ class OverlayWindow:
         cx: int,
         cy: int,
         radius: int,
-        color: str = "#f59e0b",
+        color: str = "#FF3366",
         label: str = "",
     ) -> None:
         """Draw a circle annotation on the overlay."""
+        print(f"[Overlay] Drawing circle at ({cx}, {cy}) radius={radius} label='{label}'")
+        self._cancel_bbox_clear()
         if self._canvas is None:
             return
         canvas = self._canvas
@@ -950,10 +977,12 @@ class OverlayWindow:
         y1: int,
         x2: int,
         y2: int,
-        color: str = "#f59e0b",
+        color: str = "#FF3366",
         label: str = "",
     ) -> None:
         """Draw an arrow annotation on the overlay."""
+        print(f"[Overlay] Drawing arrow from ({x1}, {y1}) to ({x2}, {y2}) label='{label}'")
+        self._cancel_bbox_clear()
         if self._canvas is None:
             return
         canvas = self._canvas
@@ -980,9 +1009,11 @@ class OverlayWindow:
         y1: int,
         x2: int,
         y2: int,
-        color: str = "#fde047",
+        color: str = "#FFCC00",
     ) -> None:
         """Draw a semi-transparent highlight bar using stipple pattern."""
+        print(f"[Overlay] Drawing highlight at ({x1}, {y1})-({x2}, {y2})")
+        self._cancel_bbox_clear()
         if self._canvas is None:
             return
         self._canvas.create_rectangle(
@@ -999,10 +1030,12 @@ class OverlayWindow:
         y1: int,
         x2: int,
         y2: int,
-        color: str = "#f59e0b",
+        color: str = "#00FFFF",
         label: str = "",
     ) -> None:
         """Draw a straight line annotation on the overlay."""
+        print(f"[Overlay] Drawing line from ({x1}, {y1}) to ({x2}, {y2}) label='{label}'")
+        self._cancel_bbox_clear()
         if self._canvas is None:
             return
         canvas = self._canvas

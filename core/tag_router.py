@@ -200,6 +200,12 @@ class TagRouter:
 
     def _handle_clicks(self, text: str) -> None:
         """[CLICK], [RCLICK], [DCLICK], [DRAG]"""
+        
+        def _before_click():
+            """Pause overlay navigation so it doesn't fight pyautogui.moveTo."""
+            if self._overlay is not None:
+                self._overlay.pause_navigation()
+
         # CLICK
         matches = list(_RE_CLICK.finditer(text))
         if not matches:
@@ -208,7 +214,11 @@ class TagRouter:
             nx, ny = int(m.group(1)), int(m.group(2))
             px, py = _norm_to_px(nx, ny)
             print(f"[TagRouter] CLICK {nx},{ny} → screen {px},{py}")
-            threading.Thread(target=lambda cx=px, cy=py: self._clicker.click(cx, cy), daemon=True).start()
+            def _do_click(cx=px, cy=py):
+                self._schedule(_before_click)
+                import time; time.sleep(0.05)
+                self._clicker.click(cx, cy)
+            threading.Thread(target=_do_click, daemon=True).start()
 
         # RCLICK
         matches = list(_RE_RCLICK.finditer(text))
@@ -218,7 +228,11 @@ class TagRouter:
             nx, ny = int(m.group(1)), int(m.group(2))
             px, py = _norm_to_px(nx, ny)
             print(f"[TagRouter] RCLICK {nx},{ny} → screen {px},{py}")
-            threading.Thread(target=lambda cx=px, cy=py: self._clicker.right_click(cx, cy), daemon=True).start()
+            def _do_rclick(cx=px, cy=py):
+                self._schedule(_before_click)
+                import time; time.sleep(0.05)
+                self._clicker.right_click(cx, cy)
+            threading.Thread(target=_do_rclick, daemon=True).start()
 
         # DCLICK
         matches = list(_RE_DCLICK.finditer(text))
@@ -228,7 +242,11 @@ class TagRouter:
             nx, ny = int(m.group(1)), int(m.group(2))
             px, py = _norm_to_px(nx, ny)
             print(f"[TagRouter] DCLICK {nx},{ny} → screen {px},{py}")
-            threading.Thread(target=lambda cx=px, cy=py: self._clicker.double_click(cx, cy), daemon=True).start()
+            def _do_dclick(cx=px, cy=py):
+                self._schedule(_before_click)
+                import time; time.sleep(0.05)
+                self._clicker.double_click(cx, cy)
+            threading.Thread(target=_do_dclick, daemon=True).start()
 
         # DRAG
         matches = list(_RE_DRAG.finditer(text))
@@ -240,10 +258,11 @@ class TagRouter:
             px1, py1 = _norm_to_px(nx1, ny1)
             px2, py2 = _norm_to_px(nx2, ny2)
             print(f"[TagRouter] DRAG {nx1},{ny1}→{nx2},{ny2} → screen {px1},{py1}→{px2},{py2}")
-            threading.Thread(
-                target=lambda ax=px1, ay=py1, bx=px2, by=py2: self._clicker.drag(ax, ay, bx, by),
-                daemon=True,
-            ).start()
+            def _do_drag(ax=px1, ay=py1, bx=px2, by=py2):
+                self._schedule(_before_click)
+                import time; time.sleep(0.05)
+                self._clicker.drag(ax, ay, bx, by)
+            threading.Thread(target=_do_drag, daemon=True).start()
 
     def _handle_boxes(self, text: str) -> None:
         """[BOX:x1,y1:x2,y2:label]"""
