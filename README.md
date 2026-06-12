@@ -27,7 +27,7 @@ With local Speech-to-Text (STT) and Text-to-Speech (TTS), Clicky responds instan
 *   🖥️ **Multi-Monitor Vision**: Captures screenshots of all connected displays and maps normalized `(1000, 1000)` coordinates correctly across monitors.
 *   ⚡ **Local & Cost-Free Audio Pipeline**:
     *   **STT**: Local transcription via `faster-whisper` (utilizes GPU/CPU efficiently).
-    *   **TTS**: Edge-TTS integration utilizing Microsoft's online translation service—no API key required!
+    *   **TTS**: Sarvam AI Text-to-Speech integration for high-quality, ultra-fast Indian voice synthesis.
 *   🤖 **Gemini Flash 2.0 Integration**: Blazing fast multimodal vision and chat response.
 *   📥 **System Tray Companion**: A minimalist blue icon in the notification area with settings for automatic launch at system boot.
 
@@ -46,7 +46,7 @@ Clicky Windows replaces the Apple-exclusive macOS APIs with robust, cross-platfo
 │  Microphone Capture        ←  sounddevice / numpy       │
 │  Screen Capture            ←  mss (multi-monitor)       │
 │  Floating Overlay Window   ←  tkinter Toplevel (topmost)│
-│  Audio Playback (TTS)      ←  edge-tts / pygame.mixer   │
+│  Audio Playback (TTS)      ←  Sarvam TTS / pygame.mixer │
 ├─────────────────────────────────────────────────────────┤
 │                     Gemini API Proxy                    │
 │      Proxies /chat requests to Google Gemini Flash      │
@@ -78,6 +78,7 @@ Create a `.env` file in the `clicky-windows/` folder:
 
 ```ini
 GEMINI_API_KEY=your_gemini_api_key_here
+SARVAM_API_KEY=your_sarvam_api_key_here
 # Optional Cloudflare Worker Proxy URL:
 # WORKER_BASE_URL=https://clicky-proxy.yourname.workers.dev
 ```
@@ -110,7 +111,7 @@ GEMINI_API_KEY=your_gemini_api_key_here
 *   `providers/`: Model API clients and translation backends.
     *   [gemini_api.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/gemini_api.py): Google Gemini Flash 2.0 streaming vision API client.
     *   [whisper_provider.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/whisper_provider.py): Local `faster-whisper` transcription handler.
-    *   [tts_client.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/tts_client.py): Edge-TTS client wrapper.
+    *   [tts_client.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/tts_client.py): Sarvam AI TTS client wrapper.
     *   [elevenlabs_client.py](file:///e:/MacroHard/Clicky%20Windows/clicky-windows/providers/elevenlabs_client.py): ElevenLabs TTS fallback client.
 
 ---
