@@ -391,13 +391,10 @@ class CompanionManager:
         clamped_norm_x = max(0, min(norm_x, 1000))
         clamped_norm_y = max(0, min(norm_y, 1000))
 
-        from core.dpi_utils import get_dpi_scale
-        dpi_scale = get_dpi_scale()
-        
-        logical_width = target_capture.display_width / dpi_scale
-        logical_height = target_capture.display_height / dpi_scale
-        logical_left = target_capture.display_left / dpi_scale
-        logical_top = target_capture.display_top / dpi_scale
+        logical_width = target_capture.display_width
+        logical_height = target_capture.display_height
+        logical_left = target_capture.display_left
+        logical_top = target_capture.display_top
 
         # We treat the coordinate from Gemini as a 0-1000 normalized point
         display_local_x = (clamped_norm_x / 1000.0) * logical_width

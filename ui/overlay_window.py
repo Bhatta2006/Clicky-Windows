@@ -153,7 +153,8 @@ class OverlayWindow:
         ctypes — equivalent to NSPanel.ignoresMouseEvents = true on macOS.
         """
         try:
-            hwnd = self._window.winfo_id()
+            self._window.update_idletasks()
+            hwnd = int(self._window.wm_frame(), 16)
             current_style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
             new_style = current_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT
             ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, new_style)
@@ -167,6 +168,9 @@ class OverlayWindow:
     def show(self):
         """Make the overlay visible and start the cursor-tracking loop."""
         self._window.deiconify()
+        # Ensure click-through is restored immediately and again shortly after the window remaps.
+        self._apply_click_through()
+        self._root.after(50, self._apply_click_through)
         self._start_cursor_tracking()
 
     def hide(self):

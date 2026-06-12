@@ -30,6 +30,7 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = "z-ai/glm-5"
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+SARVAM_API_KEY = os.environ.get("SARVAM_API_KEY", "")
 
 # Option B: Cloudflare Worker proxy
 # If you prefer to proxy requests through Cloudflare, set your Worker base URL here

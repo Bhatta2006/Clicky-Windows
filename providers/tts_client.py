@@ -19,7 +19,7 @@ import pygame
 pygame.mixer.pre_init(frequency=22050, size=-16, channels=1, buffer=2048)
 pygame.mixer.init()
 
-SARVAM_API_KEY = "sk_lqra7339_CB4HFJ8sOlr9wEkFIEuVRLrZ"
+from config import SARVAM_API_KEY
 SARVAM_API_URL = "https://api.sarvam.ai/text-to-speech/stream"
 
 class SarvamTTSClient:

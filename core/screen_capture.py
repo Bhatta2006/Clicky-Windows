@@ -75,15 +75,10 @@ def capture_all_monitors() -> List[ScreenCaptureResult]:
                 "BGRX",
             )
 
-            # Downscale to logical resolution so that the AI's coordinate
-            # outputs already live in the same space as pyautogui and tkinter.
-            # At 100 % scaling _DPI_SCALE == 1.0 and the image is unchanged.
-            if _DPI_SCALE != 1.0:
-                logical_w = int(pil_image.width / _DPI_SCALE)
-                logical_h = int(pil_image.height / _DPI_SCALE)
-                pil_image = pil_image.resize(
-                    (logical_w, logical_h), Image.LANCZOS
-                )
+            # We removed the intermediate _DPI_SCALE downscaling here because the
+            # AI predicts normalized 1000x1000 coordinates based purely on aspect ratio.
+            # Downscaling first throws away valuable resolution and makes the AI blind.
+            # The image will still be scaled down if it exceeds SCREENSHOT_MAX_DIMENSION.
 
             # Scale down so the longer edge is at most SCREENSHOT_MAX_DIMENSION,
             # preserving aspect ratio — identical to the Mac configuration logic.
