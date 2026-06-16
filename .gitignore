@@ -1,0 +1,16 @@
+# Build output
+bin/
+obj/
+*.user
+
+# Secrets
+.env
+
+# Local models (large binaries)
+models/
+*.bin
+*.ggml
+
+# IDE
+.vs/
+.idea/
