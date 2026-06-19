@@ -12,6 +12,10 @@ using VerticalAlignment = System.Windows.VerticalAlignment;
 using Orientation = System.Windows.Controls.Orientation;
 using Button = System.Windows.Controls.Button;
 using CheckBox = System.Windows.Controls.CheckBox;
+using ComboBox = System.Windows.Controls.ComboBox;
+using ComboBoxItem = System.Windows.Controls.ComboBoxItem;
+using TextBox = System.Windows.Controls.TextBox;
+using FontFamily = System.Windows.Media.FontFamily;
 
 namespace Clicky.Tray;
 
@@ -35,6 +39,12 @@ public sealed class PanelWindow : Window
     private TextBlock _statusText = null!;
     private Ellipse _statusDot = null!;
     private readonly List<Button> _brainButtons = new();
+    private ComboBox _modelCombo = null!;
+    private bool _suppressModelEvent;
+    private Button _logToggle = null!;
+    private Border _logSection = null!;
+    private TextBox _logBox = null!;
+    private bool _logVisible;
 
     private static (string Label, string Brain)[] Brains() =>
         AppConfig.AvailableBrains().Select(b => (Friendly(b), b)).ToArray();
@@ -43,6 +53,7 @@ public sealed class PanelWindow : Window
     {
         "openrouter" => "OpenRouter",
         "gemini" => "Gemini",
+        "nvidia" => "Nvidia",
         "custom" => "Custom",
         _ => b,
     };
@@ -63,8 +74,20 @@ public sealed class PanelWindow : Window
         Content = BuildContent();
 
         _manager.StatusChanged += OnStatusChanged;
+        Log.LineAppended += OnLogLine;
         Deactivated += (_, _) => Hide();           // click-outside dismiss
-        Closed += (_, _) => _manager.StatusChanged -= OnStatusChanged;
+        Closed += (_, _) =>
+        {
+            _manager.StatusChanged -= OnStatusChanged;
+            Log.LineAppended -= OnLogLine;
+        };
+        // Keep panel pinned to bottom-right when the log section expands/collapses.
+        SizeChanged += (_, _) =>
+        {
+            var wa = SystemParameters.WorkArea;
+            Left = wa.Right - ActualWidth;
+            Top = wa.Bottom - ActualHeight;
+        };
     }
 
     private UIElement BuildContent()
@@ -133,6 +156,16 @@ public sealed class PanelWindow : Window
         }
         stack.Children.Add(brainRow);
 
+        // Model picker — lists the suggested models for the selected brain.
+        stack.Children.Add(new TextBlock
+        {
+            Text = "MODEL", FontSize = 10, FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(TextSecondary), Margin = new Thickness(0, 0, 0, 6),
+        });
+        _modelCombo = BuildModelCombo();
+        stack.Children.Add(_modelCombo);
+        PopulateModels();
+
         // Start with Windows.
         var autoStart = new CheckBox
         {
@@ -151,6 +184,54 @@ public sealed class PanelWindow : Window
         quit.HorizontalAlignment = HorizontalAlignment.Left;
         ((TextBlock)quit.Content).Foreground = new SolidColorBrush(TextSecondary);
         stack.Children.Add(quit);
+
+        stack.Children.Add(Separator());
+
+        // Debug log section — collapsible console-style panel.
+        var logHeaderGrid = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+        logHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        logHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var logLabel = new TextBlock
+        {
+            Text = "DEBUG LOGS", FontSize = 10, FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(TextSecondary), VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(logLabel, 0);
+        logHeaderGrid.Children.Add(logLabel);
+
+        _logToggle = TextButton("▶ Show", ToggleLog);
+        _logToggle.HorizontalAlignment = HorizontalAlignment.Right;
+        ((TextBlock)_logToggle.Content).FontSize = 11;
+        ((TextBlock)_logToggle.Content).Foreground = new SolidColorBrush(TextSecondary);
+        Grid.SetColumn(_logToggle, 1);
+        logHeaderGrid.Children.Add(_logToggle);
+        stack.Children.Add(logHeaderGrid);
+
+        _logBox = new TextBox
+        {
+            IsReadOnly = true,
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 10,
+            Foreground = new SolidColorBrush(Rgb(0x7E, 0xC8, 0xC0)),
+            Background = new SolidColorBrush(Rgb(0x08, 0x0A, 0x09)),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(6),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            TextWrapping = TextWrapping.NoWrap,
+            Height = 200,
+            AcceptsReturn = true,
+        };
+        _logSection = new Border
+        {
+            Child = _logBox,
+            Visibility = Visibility.Collapsed,
+            BorderBrush = new SolidColorBrush(BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+        };
+        stack.Children.Add(_logSection);
 
         var root = new Border
         {
@@ -175,12 +256,61 @@ public sealed class PanelWindow : Window
         Left = wa.Right - ActualWidth;
         Top = wa.Bottom - ActualHeight;
         SyncBrainButtons();
+        PopulateModels();
     }
 
     private void SelectBrain(string brain)
     {
         _manager.SetBrain(brain);
         SyncBrainButtons();
+        PopulateModels();
+    }
+
+    private ComboBox BuildModelCombo()
+    {
+        var cb = new ComboBox
+        {
+            Margin = new Thickness(0, 0, 0, 12),
+            Foreground = new SolidColorBrush(TextPrimary),
+            Background = new SolidColorBrush(Rgb(0x17, 0x19, 0x18)),
+            BorderBrush = new SolidColorBrush(BorderSubtle),
+            FontSize = 12,
+            Padding = new Thickness(8, 4, 8, 4),
+        };
+
+        // Dark dropdown items to match the panel theme.
+        var itemStyle = new Style(typeof(ComboBoxItem));
+        itemStyle.Setters.Add(new Setter(ComboBoxItem.BackgroundProperty, new SolidColorBrush(PanelBg)));
+        itemStyle.Setters.Add(new Setter(ComboBoxItem.ForegroundProperty, new SolidColorBrush(TextPrimary)));
+        itemStyle.Setters.Add(new Setter(ComboBoxItem.PaddingProperty, new Thickness(8, 5, 8, 5)));
+        cb.ItemContainerStyle = itemStyle;
+
+        cb.SelectionChanged += (_, _) =>
+        {
+            if (_suppressModelEvent) return;
+            if (cb.SelectedItem is string m) _manager.SetModel(m);
+        };
+        return cb;
+    }
+
+    // Fill the model picker with the current brain's models and select the active one.
+    private void PopulateModels()
+    {
+        var models = AppConfig.ModelsFor(_manager.CurrentBrain).ToList();
+        var current = _manager.CurrentModel;
+
+        // Always show whatever model is actually active, even if not in the list.
+        if (!string.IsNullOrEmpty(current) && !models.Contains(current))
+            models.Insert(0, current);
+
+        _suppressModelEvent = true;
+        _modelCombo.Items.Clear();
+        foreach (var m in models) _modelCombo.Items.Add(m);
+        _modelCombo.SelectedItem = current;
+        if (_modelCombo.SelectedIndex < 0 && _modelCombo.Items.Count > 0)
+            _modelCombo.SelectedIndex = 0;
+        _modelCombo.IsEnabled = _modelCombo.Items.Count > 0;
+        _suppressModelEvent = false;
     }
 
     private void SyncBrainButtons()
@@ -205,6 +335,40 @@ public sealed class PanelWindow : Window
         };
         _statusDot.Fill = new SolidColorBrush(color);
         if (_statusDot.Effect is DropShadowEffect ds) ds.Color = color;
+    }
+
+    private void ToggleLog()
+    {
+        _logVisible = !_logVisible;
+        _logSection.Visibility = _logVisible ? Visibility.Visible : Visibility.Collapsed;
+        ((TextBlock)_logToggle.Content).Text = _logVisible ? "▼ Hide" : "▶ Show";
+        if (_logVisible && _logBox.Text.Length == 0)
+            _logBox.Text = string.Join("\n", Log.RecentLines) + "\n";
+        if (_logVisible)
+            Dispatcher.InvokeAsync(ScrollLogToEnd, System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void OnLogLine(string line)
+    {
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!_logVisible) return;
+            _logBox.AppendText(line + "\n");
+            // Trim if content exceeds ~50 KB to prevent unbounded growth.
+            if (_logBox.Text.Length > 51200)
+            {
+                var text = _logBox.Text;
+                var cut = text.IndexOf('\n', 25600);
+                if (cut >= 0) _logBox.Text = text[(cut + 1)..];
+            }
+            ScrollLogToEnd();
+        }, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
+    private void ScrollLogToEnd()
+    {
+        _logBox.CaretIndex = _logBox.Text.Length;
+        _logBox.ScrollToEnd();
     }
 
     // ── small UI builders ───────────────────────────────────────────────────────

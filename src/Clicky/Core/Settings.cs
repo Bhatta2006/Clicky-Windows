@@ -16,17 +16,19 @@ public static class Settings
         set => SetValue("Onboarded", value ? "1" : "0");
     }
 
-    public static string SelectedModel
-    {
-        get => GetString("SelectedModel", AppConfig.GeminiModel);
-        set => SetValue("SelectedModel", value);
-    }
-
     public static string SelectedBrain
     {
         get => GetString("SelectedBrain", AppConfig.LlmProvider);
         set => SetValue("SelectedBrain", value);
     }
+
+    /// <summary>Last chosen model for a given brain (stored as "Model_&lt;brain&gt;").
+    /// Returns <paramref name="fallback"/> when none has been chosen yet.</summary>
+    public static string GetModel(string brain, string fallback)
+        => GetString($"Model_{brain}", fallback);
+
+    public static void SetModel(string brain, string model)
+        => SetValue($"Model_{brain}", model);
 
     private static string GetString(string name, string fallback)
     {

@@ -22,6 +22,12 @@ public partial class App
     {
         base.OnStartup(e);
 
+        // ── Crash logging ──────────────────────────────────────────────────
+        // Catch anything that escapes so it lands in the log file instead of
+        // silently killing the tray app.
+        InstallGlobalExceptionHandlers();
+        Log.Info($"=== Clicky starting === log: {Log.FilePath}");
+
         // ── Single instance ───────────────────────────────────────────────
         _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isNew);
         if (!isNew)
@@ -43,6 +49,29 @@ public partial class App
         _tray = new TrayIcon(_companion, RequestQuit);
 
         Log.Info("Clicky is running in the background. Hold Ctrl+Alt to talk. Right-click the tray icon for options.");
+    }
+
+    private void InstallGlobalExceptionHandlers()
+    {
+        // Unhandled exceptions on the UI dispatcher — log and keep running.
+        DispatcherUnhandledException += (_, args) =>
+        {
+            Log.Error("Unhandled UI exception", args.Exception);
+            args.Handled = true;
+        };
+
+        // Fatal exceptions on any thread (logged just before the process dies).
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            Log.Error("Fatal unhandled exception",
+                args.ExceptionObject as Exception
+                ?? new Exception(args.ExceptionObject?.ToString() ?? "unknown"));
+
+        // Exceptions in background Tasks that were never awaited.
+        System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            Log.Error("Unobserved task exception", args.Exception);
+            args.SetObserved();
+        };
     }
 
     /// <summary>Graceful shutdown invoked from the tray "Quit" item.</summary>

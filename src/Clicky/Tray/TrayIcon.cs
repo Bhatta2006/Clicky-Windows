@@ -36,6 +36,9 @@ public sealed class TrayIcon : IDisposable
         var openPanel = new ToolStripMenuItem("Open Panel", null, (_, _) => _companion.ShowPanel());
         menu.Items.Add(openPanel);
 
+        var openLogs = new ToolStripMenuItem("Open Logs", null, (_, _) => Log.Open());
+        menu.Items.Add(openLogs);
+
         _autoStartItem = new ToolStripMenuItem("Start with Windows", null, OnToggleAutoStart)
         {
             Checked = AutoStart.IsEnabled(),
@@ -62,6 +65,18 @@ public sealed class TrayIcon : IDisposable
 
         // Reflect companion status text in the menu header + tooltip.
         _companion.StatusChanged += OnStatusChanged;
+        // Surface pipeline errors as a balloon so they're visible without the log.
+        _companion.ErrorOccurred += OnError;
+    }
+
+    private void OnError(string message)
+    {
+        try
+        {
+            var text = message.Length > 220 ? message[..220] + "…" : message;
+            _icon.ShowBalloonTip(6000, "Clicky — something went wrong", text, ToolTipIcon.Error);
+        }
+        catch (Exception ex) { Log.Error("Tray balloon failed", ex); }
     }
 
     private void OnStatusChanged(string status)
@@ -123,6 +138,7 @@ public sealed class TrayIcon : IDisposable
         try
         {
             _companion.StatusChanged -= OnStatusChanged;
+            _companion.ErrorOccurred -= OnError;
             _icon.Visible = false;
             _icon.Dispose();
             _generatedIcon?.Dispose();

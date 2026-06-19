@@ -19,6 +19,7 @@ public static class Providers
         var client = brain switch
         {
             "gemini" => (ILlmClient)new GeminiClient(),
+            "nvidia" => new OpenAiCompatibleClient(AppConfig.NvidiaBaseUrl, AppConfig.NvidiaApiKey, AppConfig.NvidiaModel, "nvidia"),
             "custom" => new OpenAiCompatibleClient(AppConfig.CustomBaseUrl, AppConfig.CustomApiKey, AppConfig.CustomModel, "custom"),
             _ => new OpenAiCompatibleClient(AppConfig.OpenRouterBaseUrl, AppConfig.OpenRouterApiKey, AppConfig.OpenRouterModel, "openrouter"),
         };

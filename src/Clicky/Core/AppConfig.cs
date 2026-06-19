@@ -43,6 +43,11 @@ public static class AppConfig
     public static string CustomBaseUrl => Get("CUSTOM_PROVIDER_BASE_URL", "");
     public static string CustomModel => Get("CUSTOM_PROVIDER_MODEL", "");
 
+    // Nvidia NIM — OpenAI-compatible (/v1/chat/completions). Paste a key in .env.
+    public static string NvidiaApiKey => Get("NVIDIA_API_KEY", "");
+    public static string NvidiaModel => Get("NVIDIA_MODEL", "moonshotai/kimi-k2.6");
+    public static string NvidiaBaseUrl => Get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1");
+
     /// <summary>Optional Cloudflare Worker proxy base URL. Empty = call Gemini directly.</summary>
     public static string WorkerBaseUrl => Get("WORKER_BASE_URL", "");
 
@@ -76,7 +81,42 @@ public static class AppConfig
     {
         if (!string.IsNullOrEmpty(OpenRouterApiKey)) yield return "openrouter";
         if (!string.IsNullOrEmpty(GeminiApiKey)) yield return "gemini";
+        if (!string.IsNullOrEmpty(NvidiaApiKey)) yield return "nvidia";
         if (!string.IsNullOrEmpty(CustomApiKey) && !string.IsNullOrEmpty(CustomBaseUrl)) yield return "custom";
+    }
+
+    /// <summary>
+    /// Suggested model ids for the panel's model picker, per brain. The brain's
+    /// configured default (from .env) is always listed first. Clicky's screen
+    /// pointing needs a vision-capable model — the Nvidia entries below all
+    /// accept images.
+    /// </summary>
+    public static IReadOnlyList<string> ModelsFor(string brain) => brain switch
+    {
+        "nvidia" => WithDefaultFirst(NvidiaModel,
+            "moonshotai/kimi-k2.6",
+            "meta/llama-3.2-90b-vision-instruct",
+            "meta/llama-4-maverick-17b-128e-instruct",
+            "google/gemma-3-27b-it"),
+        "openrouter" => WithDefaultFirst(OpenRouterModel,
+            "google/gemini-2.0-flash-001",
+            "anthropic/claude-3.5-sonnet",
+            "openai/gpt-4o"),
+        "gemini" => WithDefaultFirst(GeminiModel,
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+            "gemini-1.5-flash"),
+        "custom" => WithDefaultFirst(CustomModel),
+        _ => Array.Empty<string>(),
+    };
+
+    private static IReadOnlyList<string> WithDefaultFirst(string preferred, params string[] rest)
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(preferred)) list.Add(preferred.Trim());
+        foreach (var m in rest)
+            if (!string.IsNullOrWhiteSpace(m) && !list.Contains(m)) list.Add(m);
+        return list;
     }
 
     // ── Raw accessors ────────────────────────────────────────────────────────

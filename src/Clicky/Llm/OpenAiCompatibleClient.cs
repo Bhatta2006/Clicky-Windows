@@ -54,6 +54,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient
         string systemPrompt, Action<string> onDelta, CancellationToken ct)
     {
         var body = BuildBody(userText, images, history, systemPrompt);
+        Log.Info($"LLM request → {_provider} '{Model}' @ {_baseUrl} (images: {images.Count})");
 
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/chat/completions")
         {
@@ -117,7 +118,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient
         content.Add(new JsonObject { ["type"] = "text", ["text"] = userText });
         messages.Add(new JsonObject { ["role"] = "user", ["content"] = content });
 
-        return new JsonObject
+        var body = new JsonObject
         {
             ["model"] = Model,
             ["stream"] = true,
@@ -125,6 +126,13 @@ public sealed class OpenAiCompatibleClient : ILlmClient
             ["temperature"] = 0.7,
             ["messages"] = messages,
         };
+
+        // Nvidia/Kimi emit chain-of-thought by default; disable it so reasoning
+        // tokens don't leak into the spoken reply or the pointing parser.
+        if (_provider == "nvidia")
+            body["chat_template_kwargs"] = new JsonObject { ["thinking"] = false };
+
+        return body;
     }
 
     private static string? ExtractDeltaText(string json)

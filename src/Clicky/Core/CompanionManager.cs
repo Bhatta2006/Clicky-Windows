@@ -40,6 +40,9 @@ public sealed class CompanionManager
 
     public event Action<string>? StatusChanged;
 
+    /// <summary>Raised on the UI thread when the pipeline fails, with the error detail.</summary>
+    public event Action<string>? ErrorOccurred;
+
     /// <summary>Set by App; invoked when the user chooses Quit from the panel/tray.</summary>
     public Action? QuitRequested;
 
@@ -51,7 +54,21 @@ public sealed class CompanionManager
         _stt = Providers.CreateStt();
         _tts = Providers.CreateTts();
         _llm = Providers.CreateLlm(Settings.SelectedBrain);
+        ApplySavedModel();
         _systemPrompt = SystemPrompt.Build(_actions.BuildPromptSection());
+    }
+
+    /// <summary>The active brain (resolved to one that actually has a key).</summary>
+    public string CurrentBrain => Providers.ResolveBrain(Settings.SelectedBrain);
+
+    /// <summary>The model id the active brain is currently using.</summary>
+    public string CurrentModel => _llm.Model;
+
+    // Restore the user's last model choice for the active brain (if any).
+    private void ApplySavedModel()
+    {
+        var saved = Settings.GetModel(CurrentBrain, _llm.Model);
+        if (!string.IsNullOrWhiteSpace(saved)) _llm.Model = saved;
     }
 
     private static ActionRegistry BuildActions() =>
@@ -128,7 +145,7 @@ public sealed class CompanionManager
     public void SetModel(string model)
     {
         _llm.Model = model;
-        Settings.SelectedModel = model;
+        Settings.SetModel(CurrentBrain, model);
         Log.Info($"Model → {model}");
     }
 
@@ -137,7 +154,8 @@ public sealed class CompanionManager
     {
         _llm = Providers.CreateLlm(brain);
         Settings.SelectedBrain = Providers.ResolveBrain(brain);
-        Log.Info($"Brain → {Settings.SelectedBrain}");
+        ApplySavedModel();
+        Log.Info($"Brain → {Settings.SelectedBrain} ({_llm.Model})");
     }
 
     /// <summary>Invoked from the panel/tray Quit; App handles actual shutdown.</summary>
@@ -236,7 +254,11 @@ public sealed class CompanionManager
         catch (Exception ex)
         {
             Log.Error("Pipeline error", ex);
-            OnUi(() => SetStatus("Error — try again"));
+            OnUi(() =>
+            {
+                SetStatus("Error — try again");
+                ErrorOccurred?.Invoke(ex.Message);
+            });
             BackToIdle();
         }
     }
