@@ -14,3 +14,7 @@ models/
 # IDE
 .vs/
 .idea/
+
+# Claude Code (local-only)
+/skills/
+.claude/settings.local.json

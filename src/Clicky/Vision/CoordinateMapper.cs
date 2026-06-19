@@ -18,8 +18,8 @@ public static class CoordinateMapper
         else
             cap = screens.FirstOrDefault(s => s.IsCursorScreen) ?? screens[0];
 
-        double cx = Math.Clamp(x, 0, cap.JpegWidth);
-        double cy = Math.Clamp(y, 0, cap.JpegHeight);
+        double cx = Math.Clamp(x, 0, cap.JpegWidth - 1);
+        double cy = Math.Clamp(y, 0, cap.JpegHeight - 1);
 
         double physX = cap.Bounds.X + (cx / cap.JpegWidth) * cap.Bounds.Width;
         double physY = cap.Bounds.Y + (cy / cap.JpegHeight) * cap.Bounds.Height;

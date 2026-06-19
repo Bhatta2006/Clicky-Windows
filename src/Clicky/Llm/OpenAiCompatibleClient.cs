@@ -148,7 +148,9 @@ public sealed class OpenAiCompatibleClient : ILlmClient
         {
             ["model"] = Model,
             ["stream"] = true,
-            ["max_tokens"] = 1024,
+            // Generous cap so a long action tag (e.g. a many-point [DRAW:CURVE] route)
+            // is never truncated mid-tag — that's what makes Clicky "say it but not do it".
+            ["max_tokens"] = 2048,
             // Lower temperature → far more consistent at emitting action tags when asked.
             ["temperature"] = 0.4,
             ["messages"] = messages,
