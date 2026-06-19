@@ -56,18 +56,7 @@ public sealed class OpenAiCompatibleClient : ILlmClient
         var body = BuildBody(userText, images, history, systemPrompt);
         Log.Info($"LLM request → {_provider} '{Model}' @ {_baseUrl} (images: {images.Count})");
 
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/chat/completions")
-        {
-            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
-        };
-        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
-        if (_provider == "openrouter")
-        {
-            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/clicky-windows");
-            req.Headers.TryAddWithoutValidation("X-Title", "Clicky for Windows");
-        }
-
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var resp = await SendWithReasoningFallbackAsync(body, ct);
         if (!resp.IsSuccessStatusCode)
         {
             var err = await resp.Content.ReadAsStringAsync(ct);
@@ -89,6 +78,43 @@ public sealed class OpenAiCompatibleClient : ILlmClient
             if (!string.IsNullOrEmpty(delta)) { full.Append(delta); onDelta(delta); }
         }
         return full.ToString();
+    }
+
+    // POST the request body. Returns the response with headers read (body still streaming).
+    private async Task<HttpResponseMessage> SendOnceAsync(JsonObject body, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/chat/completions")
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json"),
+        };
+        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_apiKey}");
+        if (_provider == "openrouter")
+        {
+            req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://github.com/clicky-windows");
+            req.Headers.TryAddWithoutValidation("X-Title", "Clicky for Windows");
+        }
+        return await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+    }
+
+    // We ask OpenRouter to turn reasoning OFF for speed, but a few models make it
+    // mandatory and answer 400. In that case we transparently retry with reasoning
+    // left on, so a model choice never breaks the whole reply.
+    private async Task<HttpResponseMessage> SendWithReasoningFallbackAsync(JsonObject body, CancellationToken ct)
+    {
+        var resp = await SendOnceAsync(body, ct);
+        if (resp.StatusCode == HttpStatusCode.BadRequest && body.ContainsKey("reasoning"))
+        {
+            var err = await resp.Content.ReadAsStringAsync(ct);
+            resp.Dispose();
+            if (err.Contains("reasoning", StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Warn("Model requires reasoning — retrying with it enabled.");
+                body.Remove("reasoning");
+                return await SendOnceAsync(body, ct);
+            }
+            throw new HttpRequestException($"{_provider} 400: {Truncate(err, 300)}");
+        }
+        return resp;
     }
 
     private JsonObject BuildBody(
@@ -123,7 +149,8 @@ public sealed class OpenAiCompatibleClient : ILlmClient
             ["model"] = Model,
             ["stream"] = true,
             ["max_tokens"] = 1024,
-            ["temperature"] = 0.7,
+            // Lower temperature → far more consistent at emitting action tags when asked.
+            ["temperature"] = 0.4,
             ["messages"] = messages,
         };
 
@@ -131,6 +158,12 @@ public sealed class OpenAiCompatibleClient : ILlmClient
         // tokens don't leak into the spoken reply or the pointing parser.
         if (_provider == "nvidia")
             body["chat_template_kwargs"] = new JsonObject { ["thinking"] = false };
+
+        // OpenRouter: turn reasoning off. Reasoning models (e.g. GLM-4.5V) otherwise
+        // spend 20-40s emitting hidden thinking tokens before the first spoken word.
+        // SendWithReasoningFallbackAsync retries without this if a model rejects it.
+        if (_provider == "openrouter")
+            body["reasoning"] = new JsonObject { ["enabled"] = false };
 
         return body;
     }

@@ -24,8 +24,11 @@ public sealed record CapturedScreen(
 /// </summary>
 public static class ScreenCapture
 {
-    private const int MaxDimension = 1280;
-    private const long JpegQuality = 80L;
+    // Smaller, lighter screenshots → fewer image tokens → faster model prefill.
+    // Still legible enough for pointing/clicking. Coordinates are reported relative
+    // to these dimensions, so any size maps back correctly.
+    private const int MaxDimension = 1024;
+    private const long JpegQuality = 72L;
 
     public static List<CapturedScreen> CaptureAll()
     {

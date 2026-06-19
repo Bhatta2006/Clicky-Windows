@@ -22,7 +22,13 @@ public sealed class ActionRegistry
         var sb = new StringBuilder();
         sb.AppendLine("actions you can take (put tags anywhere in your reply; tags are never spoken):");
         foreach (var a in _actions) sb.AppendLine(a.PromptSpec);
-        sb.AppendLine("only act when the user clearly wants you to do something. coordinates are pixels in the attached screenshot.");
+        sb.AppendLine();
+        sb.AppendLine("using actions — important:");
+        sb.AppendLine("- when the user asks you to do, draw, point at, click, open, or highlight something, you MUST include the matching tag in this same reply. don't only say you'll do it — actually emit the tag, every time.");
+        sb.AppendLine("- coordinates are pixels in the attached screenshot (top-left origin). use the image dimensions stated in each screen's label.");
+        sb.AppendLine("- keep speaking short and natural; the tag does the real work and is silent.");
+        sb.AppendLine("- for graphs, sine/cosine waves, or any smooth shape, sample MANY points — at least 12 to 20 x,y pairs spread evenly across the width — so [DRAW:CURVE] comes out smooth instead of jagged.");
+        sb.AppendLine("- only skip acting when the user is clearly just chatting and wants nothing done.");
         return sb.ToString();
     }
 
