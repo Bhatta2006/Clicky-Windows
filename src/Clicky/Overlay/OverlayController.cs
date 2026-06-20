@@ -152,10 +152,13 @@ public sealed class OverlayController
     }
 
     // ── Drawing (physical desktop coords) ────────────────────────────────────────
-    // Zero = permanent: drawings stay until [CLEAR] is explicitly called.
-    // This lets multi-step drawings (e.g. trees built across several tags) accumulate
-    // without earlier strokes vanishing before later ones are added.
-    private static TimeSpan DrawTtl => TimeSpan.Zero;
+    // Drawings are DYNAMIC: each shape animates on, then auto-fades after DrawTtl so
+    // stale annotations clear themselves once clicky has moved on. The window is
+    // generous enough that a multi-shape diagram (e.g. a tree's edges + nodes, all
+    // emitted together in one response) stays fully visible while clicky explains it,
+    // then fades cleanly. [CLEAR] removes everything immediately; starting a new task
+    // also wipes the canvas via ClearAnnotations().
+    private static readonly TimeSpan DrawTtl = TimeSpan.FromSeconds(20);
 
     public Task DrawLineAsync(double x1, double y1, double x2, double y2)
         => DispatchDrawAsync(async () =>

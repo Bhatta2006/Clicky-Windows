@@ -33,7 +33,7 @@ public sealed record AgentResult(string Summary, string? Question, bool HitLimit
 /// </summary>
 public sealed partial class AgentLoop
 {
-    private const int MaxIterations = 12;
+    private const int MaxIterations = 16;
     // Adaptive settle: fire re-capture when screen idle for SettleIdleMs; cap at SettleMaxMs.
     private const int SettleIdleMs = 80;
     private const int SettleMaxMs  = 2000;
@@ -66,6 +66,11 @@ public sealed partial class AgentLoop
         // next iteration's observation so the LLM can recover from missed clicks.
         string? pendingWarning = null;
 
+        // Repeat-action detection: if the exact same action tag appears two consecutive
+        // times we escalate; three times we force-exit to break infinite loops.
+        string? lastActionFingerprint = null;
+        int     repeatActionCount     = 0;
+
         for (int iter = 0; iter < MaxIterations; iter++)
         {
             ct.ThrowIfCancellationRequested();
@@ -92,11 +97,11 @@ public sealed partial class AgentLoop
             string observationBase = iter == 0
                 ? goal
                 : $"{(pendingWarning != null ? pendingWarning + "\n" : "")}" +
-                  $"observation: the previous action completed. " +
-                  $"your current task is still: \"{goal}\". " +
-                  $"check the updated screenshot. if that task is now fully satisfied, " +
-                  $"emit [DONE] immediately. only continue if a strictly required step " +
-                  $"to complete exactly that task — and nothing else — has not yet happened.";
+                  $"observation: your last action went through. " +
+                  $"the goal is still: \"{goal}\". " +
+                  $"look at the updated screenshot. if the goal is genuinely complete, emit " +
+                  $"[DONE] now. otherwise keep going — take the next step that moves it forward. " +
+                  $"don't stop half-done, and don't repeat an action that already happened.";
             pendingWarning = null;
 
             string userText = hasSom
@@ -181,6 +186,37 @@ public sealed partial class AgentLoop
                     "inspect the fresh screenshot carefully and try a corrected approach — " +
                     "or emit [STUCK] if genuinely blocked.]";
 
+            // Repeat-action detection: track the dominant action tag across iterations.
+            // Two identical consecutive actions → escalate warning.
+            // Three identical consecutive actions → force-exit (breaks infinite retry loops).
+            string? fingerprint = ExtractActionFingerprint(fullResponse);
+            if (fingerprint != null)
+            {
+                if (fingerprint == lastActionFingerprint)
+                {
+                    repeatActionCount++;
+                    if (repeatActionCount >= 2)
+                    {
+                        Log.Warn($"Loop abort: same action repeated {repeatActionCount + 1}x: {fingerprint}");
+                        return new AgentResult(
+                            "i kept trying the same thing and it wasn't working — " +
+                            "try rephrasing or telling me a different approach.",
+                            null, false);
+                    }
+                    // First repeat: steer toward a genuinely different tactic next iteration.
+                    pendingWarning = (pendingWarning is null ? "" : pendingWarning + "\n") +
+                        $"[repeat warning: you've used the exact same action ({fingerprint}) " +
+                        "twice in a row and it isn't working. do NOT repeat it again. switch " +
+                        "tactics — different coordinates, a different element, a keyboard " +
+                        "shortcut, scroll it into view, or reach it by another route entirely.]";
+                }
+                else
+                {
+                    lastActionFingerprint = fingerprint;
+                    repeatActionCount     = 0;
+                }
+            }
+
             // Re-capture with SoM badges when UIA found elements; fall back to grid otherwise.
             currentScreens = currentElements.Count > 0
                 ? ScreenCapture.CaptureAll(currentElements)
@@ -259,4 +295,21 @@ public sealed partial class AgentLoop
     // Matches [CLICK:], [RCLICK:], [DCLICK:], [CLICKID:], [RCLICKID:], [DCLICKID:], [DRAG:]
     [GeneratedRegex(@"\[((R|D)?CLICK(ID)?|DRAG):", RegexOptions.IgnoreCase)]
     private static partial Regex ClickActionRx();
+
+    /// <summary>
+    /// Extracts the first real action tag from a response as a fingerprint string.
+    /// Annotation tags (DRAW/POINT/HIGHLIGHT/CLEAR) and exit tags (DONE/ASK/STUCK)
+    /// are excluded — only state-changing actions count for repeat detection.
+    /// </summary>
+    private static string? ExtractActionFingerprint(string response)
+    {
+        var m = ActionFingerprintRx().Match(response);
+        return m.Success ? m.Value : null;
+    }
+
+    // Ordered so longer names (CLICKID, RCLICKID, DCLICKID, SCROLLID) match before shorter prefixes.
+    [GeneratedRegex(
+        @"\[(?:CLICKID|RCLICKID|DCLICKID|SCROLLID|CLICK|RCLICK|DCLICK|SCROLL|DRAG|TYPE|KEY|OPEN|WAIT):[^\]]*\]",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex ActionFingerprintRx();
 }
