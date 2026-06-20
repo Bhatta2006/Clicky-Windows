@@ -56,11 +56,29 @@ public sealed partial class AgentLoop
         var loopMessages   = new List<ChatMessage>();
         var currentScreens = initialScreens;
 
-        // Element state — populated from iteration 1 onward (after the first action settles).
-        // Iteration 0 uses the pre-captured initial screens (grid mode) for zero added latency.
+        // Element state — Set-of-Mark badges + manifest the model uses for exact clicks.
         List<UiaElement> currentElements = [];
         string winTitle = "";
         Dictionary<int, (double X, double Y)> elementMap = [];
+
+        // Pre-scan UIA BEFORE the first iteration so the very first action is element-based
+        // (exact, badge-resolved) instead of a coordinate guess off the grid. The model
+        // mis-clicking on step 1 — then correcting — is the single biggest accuracy problem,
+        // and it happens precisely because step 1 had no badges. The scan has its own short
+        // timeout; if it finds elements we recapture the screens with SoM badges drawn on.
+        try
+        {
+            var initialScan = await Task.Run(() => UiaScan.Scan(), ct);
+            if (initialScan.Elements.Count > 0)
+            {
+                currentElements = initialScan.Elements;
+                winTitle        = initialScan.WindowTitle;
+                elementMap      = BuildElementMap(currentElements);
+                currentScreens  = ScreenCapture.CaptureAll(currentElements);
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { Log.Error("initial UIA pre-scan failed", ex); }
 
         // Set when a click/drag action produced no visible screen change; prepended to the
         // next iteration's observation so the LLM can recover from missed clicks.

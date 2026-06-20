@@ -25,7 +25,7 @@ public sealed class ActionRegistry
         sb.AppendLine();
         sb.AppendLine("using actions — important:");
         sb.AppendLine("- when the user asks you to do, draw, point at, click, open, or highlight something, you MUST include the matching tag in this same reply. don't only say you'll do it — actually emit the tag, every time.");
-        sb.AppendLine("- coordinates must be read from the red grid overlaid on each screenshot (see coordinate guide above) — never guess. aim for the CENTER of the target element.");
+        sb.AppendLine("- to click, prefer the element badges: match your target in the manifest and use [CLICKID:n] (exact). only use [CLICK:x,y] when no badge covers the target, reading x,y from the red grid (never guess) and aiming for the CENTER.");
         sb.AppendLine("- keep speaking short and natural; the tag does the real work and is silent.");
         sb.AppendLine("- for graphs, sine/cosine waves, or any smooth shape, sample MANY points — at least 12 to 20 x,y pairs spread evenly across the width — so [DRAW:CURVE] comes out smooth instead of jagged.");
         sb.AppendLine("- only skip acting when the user is clearly just chatting and wants nothing done.");
