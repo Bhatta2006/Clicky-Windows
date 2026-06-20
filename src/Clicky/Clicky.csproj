@@ -28,6 +28,9 @@
     <PackageReference Include="System.Speech" Version="10.0.9" />
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+    <!-- DXGI Desktop Duplication — hardware-accelerated dirty-rect settle detection -->
+    <PackageReference Include="Vortice.DXGI"       Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
   </ItemGroup>
 
 </Project>

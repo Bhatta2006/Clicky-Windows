@@ -3,19 +3,23 @@ using Clicky.Input;
 
 namespace Clicky.Actions;
 
-/// <summary>[TYPE:text] — type a string via keyboard. Use \n for Enter, \t for Tab.</summary>
+/// <summary>[TYPE:text] — type a string via keyboard. Use \n for Enter, \t for Tab, \] for literal ].</summary>
 public sealed partial class TypeAction : IAction
 {
     public string Name => "type";
     public string PromptSpec =>
-        "[TYPE:text] — type text via keyboard, e.g. [TYPE:hello world\\n]. Use \\n for Enter, \\t for Tab.";
+        "[TYPE:text] — type text via keyboard, e.g. [TYPE:hello world\\n]. Use \\n for Enter, \\t for Tab, \\] for a literal ] character.";
     public Regex Pattern => Rx();
-    [GeneratedRegex(@"\[TYPE:([^\]]*)\]", RegexOptions.IgnoreCase)]
+    // Allows \] as an escaped bracket inside the TYPE payload.
+    [GeneratedRegex(@"\[TYPE:((?:[^\]\\]|\\[\s\S])*)\]", RegexOptions.IgnoreCase)]
     private static partial Regex Rx();
 
     public async Task ExecuteAsync(Match m, ActionContext ctx)
     {
-        var text = m.Groups[1].Value.Replace("\\n", "\n").Replace("\\t", "\t");
+        var text = m.Groups[1].Value
+            .Replace("\\n", "\n")
+            .Replace("\\t", "\t")
+            .Replace("\\]", "]");
         await InputSynth.TypeTextAsync(text);
     }
 }

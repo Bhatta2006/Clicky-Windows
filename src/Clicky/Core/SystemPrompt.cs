@@ -79,6 +79,7 @@ public static class SystemPrompt
             [SCROLL:x,y:up|down:n]
           always available:
             [TYPE:text]  [KEY:combo]  [OPEN:app]  [WAIT:ms]
+            note: inside [TYPE:...] use \n for newline, \t for tab, \] for a literal ] character.
 
         annotation tags (visual only, combine freely with [DONE]):
           [POINT:x,y:label]    — fly cursor to a spot. always place LAST.

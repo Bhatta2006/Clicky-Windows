@@ -72,7 +72,7 @@ public sealed partial class OpenAppAction : IAction
         ["slack"]          = "slack.exe",
     };
 
-    public Task ExecuteAsync(Match m, ActionContext ctx)
+    public async Task ExecuteAsync(Match m, ActionContext ctx)
     {
         var target = m.Groups[1].Value.Trim();
         var resolved = Aliases.GetValueOrDefault(target, target);
@@ -84,8 +84,11 @@ public sealed partial class OpenAppAction : IAction
         catch (Exception ex)
         {
             Log.Error($"OPEN '{target}' (resolved: '{resolved}') failed", ex);
+            return;
         }
-        return Task.CompletedTask;
+        // Apps take 1-3 s to render their window. Without this wait the settle
+        // loop fires on a still-blank screen and the LLM sees a stale screenshot.
+        await Task.Delay(2000);
     }
 }
 

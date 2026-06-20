@@ -5,6 +5,7 @@ using Clicky.Llm;
 using Clicky.Overlay;
 using Clicky.Vision;
 using UiaScan = Clicky.Vision.UiaScanner;
+using DxgiChangeDetector = Clicky.Vision.DxgiChangeDetector;
 
 namespace Clicky.Core;
 
@@ -33,9 +34,9 @@ public sealed record AgentResult(string Summary, string? Question, bool HitLimit
 public sealed partial class AgentLoop
 {
     private const int MaxIterations = 12;
-    // How long to wait after executing actions before re-capturing the screen.
-    // 400ms covers clicks, types, and key combos.  App launches need [WAIT:ms].
-    private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(400);
+    // Adaptive settle: fire re-capture when screen idle for SettleIdleMs; cap at SettleMaxMs.
+    private const int SettleIdleMs = 80;
+    private const int SettleMaxMs  = 2000;
     // Keep at most this many prior loop exchanges in context to bound token use.
     private const int MaxLoopHistoryPairs = 5;
 
@@ -60,6 +61,10 @@ public sealed partial class AgentLoop
         List<UiaElement> currentElements = [];
         string winTitle = "";
         Dictionary<int, (double X, double Y)> elementMap = [];
+
+        // Set when a click/drag action produced no visible screen change; prepended to the
+        // next iteration's observation so the LLM can recover from missed clicks.
+        string? pendingWarning = null;
 
         for (int iter = 0; iter < MaxIterations; iter++)
         {
@@ -86,11 +91,13 @@ public sealed partial class AgentLoop
             // In SoM mode the manifest is appended so the LLM has element names alongside the image.
             string observationBase = iter == 0
                 ? goal
-                : $"observation: the previous action completed. " +
+                : $"{(pendingWarning != null ? pendingWarning + "\n" : "")}" +
+                  $"observation: the previous action completed. " +
                   $"your current task is still: \"{goal}\". " +
                   $"check the updated screenshot. if that task is now fully satisfied, " +
                   $"emit [DONE] immediately. only continue if a strictly required step " +
                   $"to complete exactly that task — and nothing else — has not yet happened.";
+            pendingWarning = null;
 
             string userText = hasSom
                 ? $"{observationBase}\n\n{manifest}"
@@ -155,16 +162,24 @@ public sealed partial class AgentLoop
             if (loopMessages.Count > MaxLoopHistoryPairs * 2)
                 loopMessages.RemoveRange(0, loopMessages.Count - MaxLoopHistoryPairs * 2);
 
-            // Run UIA scan concurrently with the settle delay so it costs zero extra wall-clock time.
-            // The scan is typically < 300 ms; the delay is 400 ms — it finishes before we capture.
-            var scanTask   = Task.Run(() => UiaScan.Scan(), ct);
-            await Task.Delay(SettleDelay, ct);
+            // Run UIA scan concurrently with the settle wait — typically done before settle fires.
+            DxgiChangeDetector.ResetChangeDetection();
+            var scanTask = Task.Run(() => UiaScan.Scan(), ct);
+            await DxgiChangeDetector.WaitForSettleAsync(ct, SettleIdleMs, SettleMaxMs);
             ct.ThrowIfCancellationRequested();
 
-            var scanResult    = await scanTask;
-            currentElements   = scanResult.Elements;
-            winTitle          = scanResult.WindowTitle;
-            elementMap        = BuildElementMap(currentElements);
+            var scanResult  = await scanTask;
+            currentElements = scanResult.Elements;
+            winTitle        = scanResult.WindowTitle;
+            elementMap      = BuildElementMap(currentElements);
+
+            // If a click/drag produced no visible screen change, warn the LLM next iteration.
+            if (HasClickAction(fullResponse) && !DxgiChangeDetector.HasScreenChanged())
+                pendingWarning =
+                    "[no-effect warning: the previous click/drag produced no visible screen change. " +
+                    "the target may have moved, been covered by another window, or the coordinates were off. " +
+                    "inspect the fresh screenshot carefully and try a corrected approach — " +
+                    "or emit [STUCK] if genuinely blocked.]";
 
             // Re-capture with SoM badges when UIA found elements; fall back to grid otherwise.
             currentScreens = currentElements.Count > 0
@@ -238,4 +253,10 @@ public sealed partial class AgentLoop
 
     [GeneratedRegex(@"\[(DONE|ASK|STUCK):[^\]]*\]", RegexOptions.IgnoreCase)]
     private static partial Regex ControlTagRx();
+
+    private static bool HasClickAction(string response) => ClickActionRx().IsMatch(response);
+
+    // Matches [CLICK:], [RCLICK:], [DCLICK:], [CLICKID:], [RCLICKID:], [DCLICKID:], [DRAG:]
+    [GeneratedRegex(@"\[((R|D)?CLICK(ID)?|DRAG):", RegexOptions.IgnoreCase)]
+    private static partial Regex ClickActionRx();
 }
