@@ -37,10 +37,20 @@ public static class ScreenCapture
     private const int GridStep = 100;
     private const int GridMini = 50; // unlabeled mid-point line between each pair
 
-    public static List<CapturedScreen> CaptureAll()
+    public static List<CapturedScreen> CaptureAll() => CaptureAll(null);
+
+    /// <summary>
+    /// Capture all screens. When <paramref name="elements"/> is non-empty, each
+    /// screen gets a faint coordinate grid (halved alpha) PLUS numbered SoM
+    /// badges drawn over the matching UIA elements. When null or empty, the full
+    /// grid is drawn as usual (fallback path for games / unautomatable apps).
+    /// </summary>
+    public static List<CapturedScreen> CaptureAll(IReadOnlyList<UiaElement>? elements)
     {
         var result = new List<CapturedScreen>();
         var cursor = WinForms.Cursor.Position;
+
+        bool hasSom = elements is { Count: > 0 };
 
         // Order screens with the cursor's screen first.
         var screens = WinForms.Screen.AllScreens
@@ -54,10 +64,20 @@ public static class ScreenCapture
             bool isCursor = screen.Bounds.Contains(cursor);
             int number = i + 1;
 
+            // Filter elements whose center falls on this physical screen.
+            var screenElements = hasSom
+                ? elements!.Where(e =>
+                {
+                    double cx = (e.Bounds.Left + e.Bounds.Right) / 2;
+                    double cy = (e.Bounds.Top  + e.Bounds.Bottom) / 2;
+                    return screen.Bounds.Contains((int)cx, (int)cy);
+                }).ToList()
+                : null;
+
             try
             {
-                var (jpeg, jw, jh) = CaptureScreen(screen.Bounds);
-                string label = BuildLabel(number, total, isCursor, jw, jh);
+                var (jpeg, jw, jh) = CaptureScreen(screen.Bounds, screenElements);
+                string label = BuildLabel(number, total, isCursor, jw, jh, hasSom);
                 result.Add(new CapturedScreen(jpeg, jw, jh, screen.Bounds, number, isCursor, label));
             }
             catch (Exception ex)
@@ -69,7 +89,9 @@ public static class ScreenCapture
         return result;
     }
 
-    private static (byte[] jpeg, int w, int h) CaptureScreen(Rectangle bounds)
+    private static (byte[] jpeg, int w, int h) CaptureScreen(
+        Rectangle bounds,
+        IReadOnlyList<UiaElement>? elements)
     {
         using var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
         using (var g = Graphics.FromImage(full))
@@ -91,7 +113,17 @@ public static class ScreenCapture
         }
         var toEncode = scaled ?? full;
 
-        DrawCoordinateGrid(toEncode);
+        bool hasSom = elements is { Count: > 0 };
+
+        // In SoM mode the grid uses halved alpha so badges stand out.
+        DrawCoordinateGrid(toEncode, alphaMult: hasSom ? 0.45f : 1.0f);
+
+        if (hasSom)
+        {
+            double scaleX = toEncode.Width  / (double)bounds.Width;
+            double scaleY = toEncode.Height / (double)bounds.Height;
+            DrawSomBadges(toEncode, elements!, bounds, scaleX, scaleY);
+        }
 
         try
         {
@@ -111,16 +143,21 @@ public static class ScreenCapture
     ///   - 100 px — faint labeled line
     ///   - 500 px — bold labeled line with a larger font
     /// Labels appear on all four edges so the model always has a reference nearby.
+    ///
+    /// <paramref name="alphaMult"/> scales all alpha values — use 0.45 in SoM mode
+    /// so the grid is a faint backdrop behind the element badges.
     /// </summary>
-    private static void DrawCoordinateGrid(Bitmap bmp)
+    private static void DrawCoordinateGrid(Bitmap bmp, float alphaMult = 1f)
     {
+        int A(int a) => Math.Clamp((int)(a * alphaMult), 0, 255);
+
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.None;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
-        using var mini   = new Pen(Color.FromArgb(28, 255, 30, 30));   // 50 px — barely visible tick
-        using var thin   = new Pen(Color.FromArgb(60, 255, 30, 30));   // 100 px
-        using var bold   = new Pen(Color.FromArgb(115, 255, 30, 30));  // 500 px
+        using var mini   = new Pen(Color.FromArgb(A(28),  255, 30, 30));  // 50 px — barely visible tick
+        using var thin   = new Pen(Color.FromArgb(A(60),  255, 30, 30));  // 100 px
+        using var bold   = new Pen(Color.FromArgb(A(115), 255, 30, 30));  // 500 px
         using var fontSm = new Font("Consolas", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
         using var fontLg = new Font("Consolas", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
         using var bg     = new SolidBrush(Color.FromArgb(160, 0, 0, 0));
@@ -168,11 +205,63 @@ public static class ScreenCapture
         g.DrawString(text, font, fg, x, y);
     }
 
-    private static string BuildLabel(int number, int total, bool isCursor, int w, int h)
+    /// <summary>
+    /// Draws numbered yellow badges over each UIA element bounding box.
+    /// Badge numbers match the IDs in the element manifest so the LLM can
+    /// resolve an element by name without needing pixel coordinates.
+    /// </summary>
+    private static void DrawSomBadges(
+        Bitmap bmp,
+        IReadOnlyList<UiaElement> elements,
+        Rectangle screen,
+        double scaleX,
+        double scaleY)
     {
-        string dims = $" (image dimensions: {w}x{h} pixels; a red coordinate grid is " +
-                      "overlaid with pixel numbers labeled along every edge — read target " +
-                      "coordinates from the nearest gridlines)";
+        using var g           = Graphics.FromImage(bmp);
+        using var outlinePen  = new Pen(Color.FromArgb(190, 255, 220, 0), 1.5f);
+        using var badgeBg     = new SolidBrush(Color.FromArgb(210, 20, 20, 20));
+        using var badgeText   = new SolidBrush(Color.FromArgb(255, 255, 230, 60));
+        using var font        = new Font("Consolas", 10f, FontStyle.Bold, GraphicsUnit.Pixel);
+
+        g.SmoothingMode     = SmoothingMode.None;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+        foreach (var el in elements)
+        {
+            float imgLeft = (float)((el.Bounds.Left - screen.X) * scaleX);
+            float imgTop  = (float)((el.Bounds.Top  - screen.Y) * scaleY);
+            float imgW    = (float)(el.Bounds.Width  * scaleX);
+            float imgH    = (float)(el.Bounds.Height * scaleY);
+
+            // Skip elements fully outside the image.
+            if (imgLeft + imgW < 0 || imgLeft > bmp.Width ||
+                imgTop  + imgH < 0 || imgTop  > bmp.Height) continue;
+
+            // Translucent yellow outline around the element.
+            g.DrawRectangle(outlinePen, imgLeft, imgTop, imgW, imgH);
+
+            // Badge label: " N "
+            string label = $" {el.Id} ";
+            var textSize = g.MeasureString(label, font);
+            float bx = Math.Clamp(imgLeft, 0, bmp.Width  - textSize.Width);
+            // Place badge above the element if there's room; otherwise inside.
+            float by = imgTop - textSize.Height >= 0
+                ? imgTop - textSize.Height
+                : imgTop;
+
+            g.FillRectangle(badgeBg, bx, by, textSize.Width, textSize.Height);
+            g.DrawString(label, font, badgeText, bx, by);
+        }
+    }
+
+    private static string BuildLabel(int number, int total, bool isCursor, int w, int h, bool hasSom = false)
+    {
+        string dims = hasSom
+            ? $" (image dimensions: {w}x{h} pixels; numbered badges mark interactable elements — " +
+              "use [CLICKID:n] to click them; faint red grid is a fallback for unlabelled targets)"
+            : $" (image dimensions: {w}x{h} pixels; a red coordinate grid is " +
+              "overlaid with pixel numbers labeled along every edge — read target " +
+              "coordinates from the nearest gridlines)";
         if (total == 1)
             return $"the user's screen (cursor is here){dims}";
         return isCursor

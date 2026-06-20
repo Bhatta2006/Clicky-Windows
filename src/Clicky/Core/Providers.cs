@@ -20,6 +20,7 @@ public static class Providers
         {
             "gemini" => (ILlmClient)new GeminiClient(),
             "nvidia" => new OpenAiCompatibleClient(AppConfig.NvidiaBaseUrl, AppConfig.NvidiaApiKey, AppConfig.NvidiaModel, "nvidia"),
+            "nebius" => new OpenAiCompatibleClient("https://api.tokenfactory.nebius.com/v1", AppConfig.NebiusApiKey, AppConfig.NebiusModel, "nebius"),
             "custom" => new OpenAiCompatibleClient(AppConfig.CustomBaseUrl, AppConfig.CustomApiKey, AppConfig.CustomModel, "custom"),
             _ => new OpenAiCompatibleClient(AppConfig.OpenRouterBaseUrl, AppConfig.OpenRouterApiKey, AppConfig.OpenRouterModel, "openrouter"),
         };

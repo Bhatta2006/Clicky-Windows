@@ -54,6 +54,7 @@ public sealed class PanelWindow : Window
         "openrouter" => "OpenRouter",
         "gemini" => "Gemini",
         "nvidia" => "Nvidia",
+        "nebius" => "Nebius",
         "custom" => "Custom",
         _ => b,
     };

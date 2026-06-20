@@ -21,7 +21,11 @@ public sealed partial class ClickAction : IAction
     public async Task ExecuteAsync(Match m, ActionContext ctx)
     {
         var p = ctx.ToPhysical(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), ActionParse.Group(m, 3));
-        if (p is { } pt) await InputSynth.ClickAsync((int)pt.X, (int)pt.Y);
+        if (p is not { } pt) return;
+        if (ctx.Overlay is not null)
+            await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
+        await Task.Delay(180); // dwell: user sees cursor at target before click fires
+        await InputSynth.VirtualClickAsync((int)pt.X, (int)pt.Y);
     }
 }
 
@@ -37,7 +41,11 @@ public sealed partial class RightClickAction : IAction
     public async Task ExecuteAsync(Match m, ActionContext ctx)
     {
         var p = ctx.ToPhysical(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), ActionParse.Group(m, 3));
-        if (p is { } pt) await InputSynth.ClickAsync((int)pt.X, (int)pt.Y, MouseButton.Right);
+        if (p is not { } pt) return;
+        if (ctx.Overlay is not null)
+            await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
+        await Task.Delay(180);
+        await InputSynth.VirtualClickAsync((int)pt.X, (int)pt.Y, MouseButton.Right);
     }
 }
 
@@ -53,7 +61,11 @@ public sealed partial class DoubleClickAction : IAction
     public async Task ExecuteAsync(Match m, ActionContext ctx)
     {
         var p = ctx.ToPhysical(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), ActionParse.Group(m, 3));
-        if (p is { } pt) await InputSynth.DoubleClickAsync((int)pt.X, (int)pt.Y);
+        if (p is not { } pt) return;
+        if (ctx.Overlay is not null)
+            await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
+        await Task.Delay(180);
+        await InputSynth.VirtualDoubleClickAsync((int)pt.X, (int)pt.Y);
     }
 }
 
@@ -71,7 +83,11 @@ public sealed partial class DragAction : IAction
         int? screen = ActionParse.Group(m, 5);
         var a = ctx.ToPhysical(int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value), screen);
         var b = ctx.ToPhysical(int.Parse(m.Groups[3].Value), int.Parse(m.Groups[4].Value), screen);
-        if (a is { } pa && b is { } pb)
-            await InputSynth.DragAsync((int)pa.X, (int)pa.Y, (int)pb.X, (int)pb.Y);
+        if (a is not { } pa || b is not { } pb) return;
+        // Fly virtual cursor to drag start, then perform drag with real cursor
+        // (drag requires SendInput; there's no background-drag equivalent).
+        if (ctx.Overlay is not null)
+            await ctx.Overlay.FlyToAsync(pa.X, pa.Y, null);
+        await InputSynth.DragAsync((int)pa.X, (int)pa.Y, (int)pb.X, (int)pb.Y);
     }
 }

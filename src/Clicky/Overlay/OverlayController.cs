@@ -3,36 +3,60 @@ using System.Windows;
 using System.Windows.Threading;
 using WinForms = System.Windows.Forms;
 using Clicky.Core;
-using Point = System.Windows.Point;
 
 namespace Clicky.Overlay;
 
 /// <summary>
-/// Owns one <see cref="OverlayWindow"/> per monitor and drives the tutor cursor:
-/// 60 fps cursor-follow, voice-state visuals (triangle / waveform / spinner), and
-/// the quadratic-bezier "fly to element, point, fly back" animation.
+/// Owns one <see cref="OverlayWindow"/> per monitor and drives a fully virtual
+/// agent cursor that is completely independent of the real system cursor.
 ///
-/// Everything here runs on the UI thread (DispatcherTimers + async animation),
-/// so there are no cross-thread UI violations.
+/// Two modes:
+///   Idle   — virtual cursor smoothly trails the real cursor (~280 ms lag).
+///   Agent  — virtual cursor is locked to the last action target; it does NOT
+///            drift back to the real cursor between agent steps.  The agent
+///            calls <see cref="SetAgentMode"/> to enter/leave this mode.
+///
+/// <see cref="FlyToAsync"/> is thread-safe: dispatches internally and completes
+/// only when the arc + landing pulse finish, so the agent loop can await it.
+/// The real system cursor is never touched.
 /// </summary>
 public sealed class OverlayController
 {
-    private const int OffsetX = 35;   // physical px the buddy sits off the real cursor
+    // Offset of the virtual cursor from the real cursor while idle.
+    private const int OffsetX = 30;
     private const int OffsetY = 25;
+
+    // Lerp alpha per 60 fps tick while in idle follow mode.
+    // 0.12 → ~280 ms effective lag.
+    private const double FollowAlpha = 0.12;
 
     private readonly List<OverlayWindow> _windows = new();
     private readonly DispatcherTimer _followTimer;
+    private readonly Dispatcher _dispatcher;
+
+    // Virtual cursor — physical desktop pixels.
+    private double _vx, _vy;
+    private bool _vInitialized;
+
+    // _flying     : arc or pulse animation is in progress.
+    // _drawActive : fly+draw sequence is running; cursor must stay pinned until complete.
+    // _agentActive: agent pipeline is active; cursor stays at last target between steps.
+    private bool _flying;
+    private bool _drawActive;
+    private bool _agentActive;
 
     private CursorMode _mode = CursorMode.Triangle;
-    private bool _flying;
     private float _power;
     private OverlayWindow? _active;
+    private DispatcherTimer? _bubbleTimer;
 
     public OverlayController()
     {
+        _dispatcher = Dispatcher.CurrentDispatcher;
+
         foreach (var screen in WinForms.Screen.AllScreens)
         {
-            var b = screen.Bounds; // physical px (process is PerMonitorV2)
+            var b = screen.Bounds;
             var win = new OverlayWindow(new Rect(b.X, b.Y, b.Width, b.Height));
             win.Show();
             _windows.Add(win);
@@ -46,112 +70,78 @@ public sealed class OverlayController
         _followTimer.Start();
     }
 
-    // ── Public API (UI thread) ──────────────────────────────────────────────────
+    // ── Public API ───────────────────────────────────────────────────────────────
+
     public void SetVoiceState(VoiceState state)
     {
         _mode = state switch
         {
-            VoiceState.Listening => CursorMode.Waveform,
+            VoiceState.Listening  => CursorMode.Waveform,
             VoiceState.Processing => CursorMode.Spinner,
-            _ => CursorMode.Triangle,
+            _                     => CursorMode.Triangle,
         };
     }
 
     public void SetPower(float level) => _power = level;
 
-    /// <summary>Show a transient speech bubble near the cursor (welcome/onboarding).</summary>
+    /// <summary>
+    /// Called by CompanionManager to pin/unpin the virtual cursor from the real one.
+    /// While active the cursor stays at the last action target; on deactivate it
+    /// smoothly drifts back to the real cursor via the normal follow lerp.
+    /// </summary>
+    public void SetAgentMode(bool active) => _agentActive = active;
+
+    /// <summary>Show a transient speech bubble near the virtual cursor (welcome / onboarding).</summary>
     public void ShowMessage(string text, double seconds = 3.5)
     {
         if (_flying) return;
-        var (cx, cy) = NativeOverlay.CursorPos();
-        var win = FindWindow(cx + OffsetX, cy + OffsetY) ?? FindWindow(cx, cy);
+        EnsureInitialized();
+
+        var win = FindWindow(_vx, _vy);
         if (win is null) return;
 
         win.SetMode(CursorMode.Triangle);
-        var local = win.PhysicalToLocal(cx + OffsetX, cy + OffsetY);
+        var local = win.PhysicalToLocal(_vx, _vy);
         win.MoveToLocal(local);
         win.ShowBubble(text, local);
 
-        var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(seconds) };
-        t.Tick += (_, _) => { t.Stop(); HideBubbles(); };
-        t.Start();
+        StartBubbleTimer(seconds);
     }
 
-    /// <summary>Fly the cursor to a physical screen point, point + speak-bubble, then return.</summary>
-    public async void FlyToAsync(double physX, double physY, string? label)
+    /// <summary>
+    /// Thread-safe.  Flies the virtual cursor from its current position to
+    /// (physX, physY) on a Bézier arc, plays a landing pulse, optionally shows
+    /// a label bubble, then returns.  Real cursor is never moved.
+    /// </summary>
+    public Task FlyToAsync(double physX, double physY, string? label)
     {
-        if (_flying) return;
-        _flying = true;
-        try
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _dispatcher.InvokeAsync(async () =>
         {
-            var (sx, sy) = NativeOverlay.CursorPos();
-            var (tx, ty) = ClampToMonitor(physX + 8, physY + 12);
-
-            await ArcAsync(sx, sy, tx, ty);                 // fly out
-            ShowBubble(tx, ty, string.IsNullOrWhiteSpace(label) ? RandomPhrase() : label!);
-            await Task.Delay(3000);                          // point for 3s
-            HideBubbles();
-
-            var (cx, cy) = NativeOverlay.CursorPos();        // fly back to wherever the mouse is now
-            await ArcAsync(tx, ty, cx, cy);
-        }
-        catch (Exception ex) { Log.Error("Flight failed", ex); }
-        finally { _flying = false; }
+            await FlyToInternalAsync(physX, physY, label);
+            tcs.TrySetResult();
+        });
+        return tcs.Task;
     }
 
-    /// <summary>Highlight a physical-desktop rectangle for a few seconds.</summary>
+    public Task HighlightAsync(double physX, double physY, double physW, double physH, double seconds = 2.5)
+        => DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(physX, physY, null);
+            var win = FindWindow(physX + physW / 2, physY + physH / 2) ?? FindWindow(physX, physY);
+            if (win is null) return;
+            var tl = win.PhysicalToLocal(physX, physY);
+            await win.AddHighlightAnimated(
+                new Rect(tl.X, tl.Y, physW / win.DpiScale, physH / win.DpiScale),
+                TimeSpan.FromSeconds(seconds));
+        }, "Highlight");
+
     public void Highlight(double physX, double physY, double physW, double physH, double seconds = 2.5)
-    {
-        var win = FindWindow(physX + physW / 2, physY + physH / 2) ?? FindWindow(physX, physY);
-        if (win is null) return;
-        var tl = win.PhysicalToLocal(physX, physY);
-        win.AddHighlight(new Rect(tl.X, tl.Y, physW / win.DpiScale, physH / win.DpiScale),
-            TimeSpan.FromSeconds(seconds));
-    }
+        => _ = HighlightAsync(physX, physY, physW, physH, seconds);
 
     public void ClearAnnotations()
     {
         foreach (var w in _windows) w.ClearAnnotations();
-    }
-
-    // ── Drawing (physical desktop coords) ───────────────────────────────────────
-    private static TimeSpan DrawTtl => TimeSpan.FromSeconds(6);
-
-    public void DrawLine(double x1, double y1, double x2, double y2)
-    {
-        var win = FindWindow((x1 + x2) / 2, (y1 + y2) / 2) ?? FindWindow(x1, y1);
-        win?.DrawLineLocal(win.PhysicalToLocal(x1, y1), win.PhysicalToLocal(x2, y2), DrawTtl);
-    }
-
-    public void DrawArrow(double x1, double y1, double x2, double y2)
-    {
-        var win = FindWindow((x1 + x2) / 2, (y1 + y2) / 2) ?? FindWindow(x1, y1);
-        win?.DrawArrowLocal(win.PhysicalToLocal(x1, y1), win.PhysicalToLocal(x2, y2), DrawTtl);
-    }
-
-    public void DrawRect(double x, double y, double w, double h)
-    {
-        var win = FindWindow(x + w / 2, y + h / 2) ?? FindWindow(x, y);
-        if (win is null) return;
-        var tl = win.PhysicalToLocal(x, y);
-        win.DrawRectLocal(new Rect(tl.X, tl.Y, w / win.DpiScale, h / win.DpiScale), DrawTtl);
-    }
-
-    public void DrawEllipse(double x, double y, double w, double h)
-    {
-        var win = FindWindow(x + w / 2, y + h / 2) ?? FindWindow(x, y);
-        if (win is null) return;
-        var tl = win.PhysicalToLocal(x, y);
-        win.DrawEllipseLocal(new Rect(tl.X, tl.Y, w / win.DpiScale, h / win.DpiScale), DrawTtl);
-    }
-
-    public void DrawCurve(IReadOnlyList<(double X, double Y)> pts)
-    {
-        if (pts.Count == 0) return;
-        var win = FindWindow(pts[0].X, pts[0].Y);
-        if (win is null) return;
-        var locals = pts.Select(p => win.PhysicalToLocal(p.X, p.Y)).ToList();
-        win.DrawCurveLocal(locals, DrawTtl);
     }
 
     public void Stop()
@@ -161,53 +151,213 @@ public sealed class OverlayController
         _windows.Clear();
     }
 
-    // ── Follow loop ─────────────────────────────────────────────────────────────
+    // ── Drawing (physical desktop coords) ────────────────────────────────────────
+    private static TimeSpan DrawTtl => TimeSpan.FromSeconds(6);
+
+    public Task DrawLineAsync(double x1, double y1, double x2, double y2)
+        => DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(x1, y1, null);
+            var win = FindWindow((x1 + x2) / 2, (y1 + y2) / 2) ?? FindWindow(x1, y1);
+            if (win is null) return;
+            await win.DrawLineAnimated(win.PhysicalToLocal(x1, y1), win.PhysicalToLocal(x2, y2), DrawTtl);
+        }, "DrawLine");
+
+    public void DrawLine(double x1, double y1, double x2, double y2) => _ = DrawLineAsync(x1, y1, x2, y2);
+
+    public Task DrawArrowAsync(double x1, double y1, double x2, double y2)
+        => DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(x1, y1, null);
+            var win = FindWindow((x1 + x2) / 2, (y1 + y2) / 2) ?? FindWindow(x1, y1);
+            if (win is null) return;
+            await win.DrawArrowAnimated(win.PhysicalToLocal(x1, y1), win.PhysicalToLocal(x2, y2), DrawTtl);
+        }, "DrawArrow");
+
+    public void DrawArrow(double x1, double y1, double x2, double y2) => _ = DrawArrowAsync(x1, y1, x2, y2);
+
+    public Task DrawRectAsync(double x, double y, double w, double h)
+        => DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(x, y, null);
+            var win = FindWindow(x + w / 2, y + h / 2) ?? FindWindow(x, y);
+            if (win is null) return;
+            var tl = win.PhysicalToLocal(x, y);
+            await win.DrawRectAnimated(new Rect(tl.X, tl.Y, w / win.DpiScale, h / win.DpiScale), DrawTtl);
+        }, "DrawRect");
+
+    public void DrawRect(double x, double y, double w, double h) => _ = DrawRectAsync(x, y, w, h);
+
+    public Task DrawEllipseAsync(double x, double y, double w, double h)
+        => DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(x + w / 2, y + h / 2, null);
+            var win = FindWindow(x + w / 2, y + h / 2) ?? FindWindow(x, y);
+            if (win is null) return;
+            var tl = win.PhysicalToLocal(x, y);
+            await win.DrawEllipseAnimated(new Rect(tl.X, tl.Y, w / win.DpiScale, h / win.DpiScale), DrawTtl);
+        }, "DrawEllipse");
+
+    public void DrawEllipse(double x, double y, double w, double h) => _ = DrawEllipseAsync(x, y, w, h);
+
+    public Task DrawCurveAsync(IReadOnlyList<(double X, double Y)> pts)
+    {
+        if (pts.Count == 0) return Task.CompletedTask;
+        return DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(pts[0].X, pts[0].Y, null);
+            var win = FindWindow(pts[0].X, pts[0].Y);
+            if (win is null) return;
+            var locals = pts.Select(p => win.PhysicalToLocal(p.X, p.Y)).ToList();
+            await win.DrawCurveAnimated(locals, DrawTtl);
+        }, "DrawCurve");
+    }
+
+    public void DrawCurve(IReadOnlyList<(double X, double Y)> pts) => _ = DrawCurveAsync(pts);
+
+    /// <summary>Marshal an async draw action to the UI dispatcher, pinning the cursor for the full duration.</summary>
+    private Task DispatchDrawAsync(Func<Task> action, string name)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _dispatcher.InvokeAsync(async () =>
+        {
+            _drawActive = true;   // pin cursor: suppresses FollowTick lerp until we're done
+            try   { await action(); }
+            catch (Exception ex) { Log.Error($"{name} failed", ex); }
+            finally
+            {
+                _drawActive = false;   // release: cursor smoothly drifts back to mouse
+                tcs.TrySetResult();
+            }
+        });
+        return tcs.Task;
+    }
+
+    // ── Idle follow (UI thread, 60 fps) ──────────────────────────────────────────
+
     private void FollowTick()
     {
-        if (_flying) return;
+        EnsureInitialized();
 
-        var (cx, cy) = NativeOverlay.CursorPos();
-        var win = FindWindow(cx + OffsetX, cy + OffsetY) ?? FindWindow(cx, cy);
+        if (!_flying && !_drawActive)
+        {
+            if (_agentActive)
+            {
+                // Agent is working: keep virtual cursor exactly where it is.
+                // When the agent finishes (_agentActive = false) the lerp below
+                // will resume and smoothly glide the cursor back to the real mouse.
+            }
+            else
+            {
+                var (cx, cy) = NativeOverlay.CursorPos();
+                double tx = cx + OffsetX, ty = cy + OffsetY;
+                _vx += (tx - _vx) * FollowAlpha;
+                _vy += (ty - _vy) * FollowAlpha;
+            }
+        }
+
+        var win = FindWindow(_vx, _vy);
         if (win is null) return;
 
-        ShowOn(win, _mode, cx + OffsetX, cy + OffsetY, rotation: -35, scale: 1.0);
+        ShowOn(win, _mode, _vx, _vy, rotation: -35, scale: 1.0);
         if (_mode == CursorMode.Waveform) win.SetPower(_power);
     }
 
-    // ── Bezier flight ───────────────────────────────────────────────────────────
+    // ── Core flight (UI thread) ──────────────────────────────────────────────────
+
+    private async Task FlyToInternalAsync(double physX, double physY, string? label)
+    {
+        if (_flying) return;
+        _flying = true;
+        HideBubbles();
+        StopBubbleTimer();
+        try
+        {
+            await ArcAsync(_vx, _vy, physX, physY);
+            _vx = physX;
+            _vy = physY;
+
+            // Landing pulse: quick scale bounce so the user registers "arrived here".
+            await LandPulseAsync(physX, physY);
+
+            if (!string.IsNullOrWhiteSpace(label))
+            {
+                ShowBubble(physX, physY, label);
+                StartBubbleTimer(4.0);
+            }
+        }
+        catch (Exception ex) { Log.Error("Flight failed", ex); }
+        finally { _flying = false; }
+    }
+
+    // ── Bézier arc ───────────────────────────────────────────────────────────────
+
     private async Task ArcAsync(double x0, double y0, double x1, double y1)
     {
         double dist = Math.Sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
-        double dur = Math.Clamp(dist / 800.0, 0.6, 1.4);
-        double arcH = Math.Min(dist * 0.2, 80);
+        if (dist < 2) return;
 
-        // Control point: midpoint raised "up" for a parabolic arc.
+        // 0.35–0.9 s based on distance.  Faster than before so the user sees action,
+        // but the landing pulse + agent-lock give enough visual weight on arrival.
+        double dur  = Math.Clamp(dist / 1200.0, 0.35, 0.9);
+        double arcH = Math.Min(dist * 0.18, 60);
+
         double mx = (x0 + x1) / 2, my = (y0 + y1) / 2 - arcH;
 
         await AnimateAsync(dur, p =>
         {
-            double t = p * p * (3 - 2 * p);               // smoothstep
-            double u = 1 - t;
+            double t  = EaseInOut(p);
+            double u  = 1 - t;
             double px = u * u * x0 + 2 * u * t * mx + t * t * x1;
             double py = u * u * y0 + 2 * u * t * my + t * t * y1;
 
-            double tanx = 2 * u * (mx - x0) + 2 * t * (x1 - mx);
-            double tany = 2 * u * (my - y0) + 2 * t * (y1 - my);
-            double rot = Math.Atan2(tany, tanx) * 180 / Math.PI + 90;
+            _vx = px; _vy = py;
 
-            double scale = 1.0 + Math.Sin(p * Math.PI) * 0.3;
+            double tanx  = 2 * u * (mx - x0) + 2 * t * (x1 - mx);
+            double tany  = 2 * u * (my - y0) + 2 * t * (y1 - my);
+            double rot   = Math.Atan2(tany, tanx) * 180 / Math.PI + 90;
+            double scale = 1.0 + Math.Sin(p * Math.PI) * 0.25;  // swells mid-arc
 
             var win = FindWindow(px, py);
             if (win is not null) ShowOn(win, CursorMode.Triangle, px, py, rot, scale);
         });
     }
 
+    /// <summary>
+    /// Quick decaying-oscillation bounce when the cursor lands.
+    /// Scale: 1.0 → 1.35 (peak at t≈0) → 0.97 (slight undershoot) → 1.0 (settled).
+    /// Duration: 300 ms.
+    /// </summary>
+    private async Task LandPulseAsync(double physX, double physY)
+    {
+        var win = FindWindow(physX, physY);
+        if (win is null) return;
+
+        await AnimateAsync(0.30, p =>
+        {
+            // Decaying cosine: peaks immediately, decays to neutral.
+            double scale = 1.0 + 0.35 * Math.Exp(-p * 9) * Math.Cos(p * Math.PI * 3);
+            win.SetMode(CursorMode.Triangle);
+            var local = win.PhysicalToLocal(physX, physY);
+            win.MoveToLocal(local);
+            win.SetTriangleTransform(-35, scale);
+        });
+
+        // Settle to exactly 1.0 after the pulse.
+        var w2 = FindWindow(physX, physY);
+        w2?.SetTriangleTransform(-35, 1.0);
+    }
+
+    private static double EaseInOut(double t) =>
+        t < 0.5 ? 4 * t * t * t : 1 - Math.Pow(-2 * t + 2, 3) / 2;
+
     private static Task AnimateAsync(double seconds, Action<double> onProgress)
     {
-        var tcs = new TaskCompletionSource();
-        var sw = Stopwatch.StartNew();
+        var tcs   = new TaskCompletionSource();
+        var sw    = Stopwatch.StartNew();
         var timer = new DispatcherTimer(DispatcherPriority.Render)
-        { Interval = TimeSpan.FromMilliseconds(16) };
+            { Interval = TimeSpan.FromMilliseconds(16) };
+
         timer.Tick += (_, _) =>
         {
             double p = Math.Min(1.0, sw.Elapsed.TotalSeconds / seconds);
@@ -218,8 +368,10 @@ public sealed class OverlayController
         return tcs.Task;
     }
 
-    // ── Rendering helpers ───────────────────────────────────────────────────────
-    private void ShowOn(OverlayWindow win, CursorMode mode, double physX, double physY, double rotation, double scale)
+    // ── Rendering helpers ────────────────────────────────────────────────────────
+
+    private void ShowOn(OverlayWindow win, CursorMode mode,
+                        double physX, double physY, double rotation, double scale)
     {
         if (_active is not null && !ReferenceEquals(_active, win))
             _active.SetMode(CursorMode.Hidden);
@@ -244,21 +396,29 @@ public sealed class OverlayController
         foreach (var w in _windows) w.HideBubble();
     }
 
+    private void StartBubbleTimer(double seconds)
+    {
+        StopBubbleTimer();
+        _bubbleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(seconds) };
+        _bubbleTimer.Tick += (_, _) => { StopBubbleTimer(); HideBubbles(); };
+        _bubbleTimer.Start();
+    }
+
+    private void StopBubbleTimer()
+    {
+        _bubbleTimer?.Stop();
+        _bubbleTimer = null;
+    }
+
     private OverlayWindow? FindWindow(double physX, double physY) =>
         _windows.FirstOrDefault(w => w.ContainsPhysical(physX, physY));
 
-    private (double, double) ClampToMonitor(double x, double y)
+    private void EnsureInitialized()
     {
-        var win = FindWindow(x, y);
-        if (win is null) return (x, y);
-        var b = win.MonitorBounds;
-        double cx = Math.Clamp(x, b.X + 20, b.X + b.Width - 20);
-        double cy = Math.Clamp(y, b.Y + 20, b.Y + b.Height - 20);
-        return (cx, cy);
+        if (_vInitialized) return;
+        var (cx, cy) = NativeOverlay.CursorPos();
+        _vx = cx + OffsetX;
+        _vy = cy + OffsetY;
+        _vInitialized = true;
     }
-
-    private static readonly string[] Phrases =
-        { "right here!", "this one!", "over here!", "click this!", "here it is!", "found it!" };
-    private int _phraseIdx;
-    private string RandomPhrase() => Phrases[_phraseIdx++ % Phrases.Length];
 }

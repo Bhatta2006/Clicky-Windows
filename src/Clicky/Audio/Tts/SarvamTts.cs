@@ -136,9 +136,13 @@ public sealed class SarvamTts : ITextToSpeech, IDisposable
 
     private void PlayWav(byte[] wav)
     {
-        using var ms = new MemoryStream(wav);
+        using var ms     = new MemoryStream(wav);
         using var reader = new WaveFileReader(ms);
-        using var outDev = new WaveOutEvent();
+
+        // DesiredLatency = 100ms: smaller buffers mean audio starts faster and
+        // PlaybackStopped fires closer to the true end of audio output.
+        // The default 300ms causes both a start delay and a 200ms end clip.
+        using var outDev = new WaveOutEvent { DesiredLatency = 100 };
         var done = new ManualResetEventSlim(false);
         outDev.PlaybackStopped += (_, _) => done.Set();
         outDev.Init(reader);
@@ -146,6 +150,13 @@ public sealed class SarvamTts : ITextToSpeech, IDisposable
         lock (_gate) { _currentOut = outDev; }
         outDev.Play();
         done.Wait();
+
+        // PlaybackStopped fires when the managed buffer is consumed, but the
+        // audio hardware still holds ~DesiredLatency ms of samples in its own
+        // output buffer.  Disposing immediately kills that tail.  Sleep long
+        // enough for the hardware to drain before we release the device.
+        Thread.Sleep(120);
+
         lock (_gate) { if (ReferenceEquals(_currentOut, outDev)) _currentOut = null; }
     }
 

@@ -32,11 +32,13 @@ public sealed class CompanionManager
 
     private readonly List<ChatMessage> _history = new();
     private readonly ActionRegistry _actions = BuildActions();
-    private readonly string _systemPrompt;
 
     private OverlayController? _overlay;
     private PanelWindow? _panel;
     private CancellationTokenSource? _pipelineCts;
+    // True while AgentLoop is running; prevents OnTtsIdle from resetting state
+    // to Idle between iterations (TTS goes silent after every step).
+    private bool _loopRunning;
 
     public event Action<string>? StatusChanged;
 
@@ -55,7 +57,6 @@ public sealed class CompanionManager
         _tts = Providers.CreateTts();
         _llm = Providers.CreateLlm(Settings.SelectedBrain);
         ApplySavedModel();
-        _systemPrompt = SystemPrompt.Build(_actions.BuildPromptSection());
     }
 
     /// <summary>The active brain (resolved to one that actually has a key).</summary>
@@ -73,19 +74,38 @@ public sealed class CompanionManager
 
     private static ActionRegistry BuildActions() =>
         new ActionRegistry()
+            // element-id actions (SoM mode — preferred when badges are visible)
+            .Register(new ClickIdAction())
+            .Register(new RightClickIdAction())
+            .Register(new DoubleClickIdAction())
+            .Register(new ScrollIdAction())
+            // coordinate-based mouse (fallback / grid mode)
             .Register(new ClickAction())
             .Register(new RightClickAction())
             .Register(new DoubleClickAction())
             .Register(new Clicky.Actions.DragAction())
+            // apps & web
             .Register(new OpenAppAction())
             .Register(new OpenUrlAction())
+            // overlay
             .Register(new HighlightAction())
             .Register(new DrawLineAction())
             .Register(new DrawArrowAction())
             .Register(new DrawRectAction())
             .Register(new DrawEllipseAction())
             .Register(new DrawCurveAction())
-            .Register(new ClearAction());
+            .Register(new ClearAction())
+            // keyboard & timing (Phase 1 agent)
+            .Register(new TypeAction())
+            .Register(new KeyAction())
+            .Register(new ScrollAction())
+            .Register(new WaitAction())
+            // pointing (fly-to overlay animation)
+            .Register(new PointAction())
+            // agent loop control (no-ops; exist only to appear in system prompt)
+            .Register(new DoneAction())
+            .Register(new AskAction())
+            .Register(new StuckAction());
 
     public void Start()
     {
@@ -189,9 +209,8 @@ public sealed class CompanionManager
     {
         try
         {
-            // 1+2. Transcribe and capture screens CONCURRENTLY (latency: overlap
-            // the STT network round-trip with GDI screen capture).
-            var capTask = Task.Run(ScreenCapture.CaptureAll, ct);
+            // 1+2. Transcribe and capture screens concurrently.
+            var capTask  = Task.Run(ScreenCapture.CaptureAll, ct);
             var userText = await _stt.TranscribeAsync(pcm, ct);
             ct.ThrowIfCancellationRequested();
 
@@ -204,47 +223,49 @@ public sealed class CompanionManager
             Log.Info($"Heard: {userText}");
 
             var screens = await capTask;
-            var images = screens
-                .Select(s => new LlmImage(s.Jpeg, "image/jpeg", s.Label))
-                .ToList();
             ct.ThrowIfCancellationRequested();
 
-            // 3. Stream the model → speak sentences as they arrive.
-            var chunker = new TtsChunker(_tts);
-            OnUi(() => { SetState(VoiceState.Responding); SetStatus("Speaking…"); });
-
-            string full = await _llm.StreamChatAsync(
-                userText, images, _history, _systemPrompt,
-                onDelta: d => chunker.Push(d),
-                ct: ct);
-
-            ct.ThrowIfCancellationRequested();
-            chunker.Flush();
-
-            // 4. Parse pointing (the fly-to-element animation lands in Phase 2).
-            var result = PointingParser.Parse(full);
-            Log.Info($"Said: {Trunc(result.SpokenText)}" +
-                     (result.Coordinate is { } c ? $"  [POINT {c.X},{c.Y} '{result.Label}']" : ""));
-
-            // 4b. If the model pointed at something, fly the tutor cursor there.
-            if (result.Coordinate is { } coord)
+            OnUi(() =>
             {
-                var pt = CoordinateMapper.ToPhysical(coord.X, coord.Y, result.ScreenNumber, screens);
-                if (pt is { } p)
-                    OnUi(() => _overlay?.FlyToAsync(p.X, p.Y, result.Label));
+                SetState(VoiceState.Responding);
+                SetStatus("thinking…");
+                _overlay?.ClearAnnotations(); // wipe drawings/highlights from the previous task
+            });
+
+            // 3. Run the agent loop: model reasons → acts → observes, until [DONE].
+            // _loopRunning suppresses the OnTtsIdle→BackToIdle path for the duration.
+            _loopRunning = true;
+            AgentResult result;
+            try
+            {
+                result = await new AgentLoop().RunAsync(
+                    goal:                userText,
+                    initialScreens:      screens,
+                    conversationHistory: _history,
+                    llm:                 _llm,
+                    buildPrompt:         hasSom => SystemPrompt.Build(_actions.BuildPromptSection(), hasSom),
+                    actions:             _actions,
+                    tts:                 _tts,
+                    overlay:             _overlay,
+                    onUi:                OnUi,
+                    onStatus:            s => OnUi(() => SetStatus(s)),
+                    ct:                  ct);
+            }
+            finally
+            {
+                _loopRunning = false;
             }
 
-            // 4c. Execute any action tags (click/drag/open/highlight/draw…), in order.
-            var actx = new ActionContext { Screens = screens, Overlay = _overlay, OnUi = OnUi };
-            await _actions.ProcessAsync(full, actx);
+            ct.ThrowIfCancellationRequested();
 
-            // 5. Update history (cap to N exchanges).
+            // 4. Update conversation history with goal + agent summary.
             _history.Add(new ChatMessage("user", userText));
-            _history.Add(new ChatMessage("assistant", result.SpokenText));
+            _history.Add(new ChatMessage("assistant", result.Summary));
             int max = AppConfig.MaxHistoryExchanges * 2;
             if (_history.Count > max) _history.RemoveRange(0, _history.Count - max);
 
-            // If nothing is being spoken, return to idle now; otherwise OnTtsIdle will.
+            Log.Info($"Agent done — {result.Summary}");
+
             if (!_tts.IsBusy) BackToIdle();
         }
         catch (OperationCanceledException)
@@ -265,8 +286,9 @@ public sealed class CompanionManager
 
     private void OnTtsIdle()
     {
-        // TTS finished speaking the full response.
-        if (State == VoiceState.Responding) BackToIdle();
+        // Only go idle when the agent loop is not running — during the loop, TTS
+        // goes quiet after every step and we must NOT reset state to Idle mid-task.
+        if (State == VoiceState.Responding && !_loopRunning) BackToIdle();
     }
 
     private void BackToIdle() => OnUi(() => { SetState(VoiceState.Idle); SetStatus("Ready"); });
@@ -275,7 +297,13 @@ public sealed class CompanionManager
     private void SetState(VoiceState state)
     {
         State = state;
-        OnUi(() => _overlay?.SetVoiceState(state));
+        OnUi(() =>
+        {
+            _overlay?.SetVoiceState(state);
+            // Lock virtual cursor to last target while agent is working so it doesn't
+            // drift back to the real mouse between steps.
+            _overlay?.SetAgentMode(state == VoiceState.Responding);
+        });
     }
 
     internal void SetStatus(string status) => OnUi(() => StatusChanged?.Invoke(status));

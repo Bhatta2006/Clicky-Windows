@@ -15,6 +15,13 @@ public sealed class ActionContext
     public required OverlayController? Overlay { get; init; }
     public required Action<Action> OnUi { get; init; }
 
+    /// <summary>
+    /// Maps UIA element IDs to their physical center coordinates (set when
+    /// UIA elements were found for this iteration; null in fallback/grid mode).
+    /// Used by [CLICKID:n] and friends to resolve element numbers to screen positions.
+    /// </summary>
+    public IReadOnlyDictionary<int, (double X, double Y)>? ElementMap { get; init; }
+
     public (double X, double Y)? ToPhysical(int x, int y, int? screen) =>
         CoordinateMapper.ToPhysical(x, y, screen, Screens);
 

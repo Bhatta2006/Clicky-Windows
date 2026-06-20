@@ -1,0 +1,241 @@
+using System.Text.RegularExpressions;
+using Clicky.Actions;
+using Clicky.Audio.Tts;
+using Clicky.Llm;
+using Clicky.Overlay;
+using Clicky.Vision;
+using UiaScan = Clicky.Vision.UiaScanner;
+
+namespace Clicky.Core;
+
+/// <summary>
+/// Result returned when the agent loop exits.
+/// Summary  — what the agent accomplished (spoken status / overlay label).
+/// Question — non-null when the agent emitted [ASK:...] and needs user input.
+/// HitLimit — true if we exhausted MaxIterations without a terminal tag.
+/// </summary>
+public sealed record AgentResult(string Summary, string? Question, bool HitLimit);
+
+/// <summary>
+/// Drives the ReAct (Reason → Act → Observe) loop for multi-step tasks.
+///
+/// Each iteration:
+///   1. Sends goal + accumulated observations + fresh screenshots to the LLM.
+///   2. Streams the response through TTS (narration is spoken as it arrives).
+///   3. Executes any action tags via ActionRegistry.
+///   4. Checks for [DONE] / [ASK] / [STUCK] to decide whether to continue.
+///   5. Re-captures the screen and injects an observation message for the next turn.
+///
+/// Simple one-shot responses (Q&amp;A, quick actions) are handled naturally: the
+/// model speaks, acts, and immediately emits [DONE:] — the loop exits after one
+/// iteration.  Multi-step tasks iterate autonomously until the goal is met.
+/// </summary>
+public sealed partial class AgentLoop
+{
+    private const int MaxIterations = 12;
+    // How long to wait after executing actions before re-capturing the screen.
+    // 400ms covers clicks, types, and key combos.  App launches need [WAIT:ms].
+    private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(400);
+    // Keep at most this many prior loop exchanges in context to bound token use.
+    private const int MaxLoopHistoryPairs = 5;
+
+    public async Task<AgentResult> RunAsync(
+        string goal,
+        List<CapturedScreen> initialScreens,
+        IReadOnlyList<ChatMessage> conversationHistory,
+        ILlmClient llm,
+        Func<bool, string> buildPrompt,
+        ActionRegistry actions,
+        ITextToSpeech tts,
+        OverlayController? overlay,
+        Action<Action> onUi,
+        Action<string> onStatus,
+        CancellationToken ct)
+    {
+        var loopMessages   = new List<ChatMessage>();
+        var currentScreens = initialScreens;
+
+        // Element state — populated from iteration 1 onward (after the first action settles).
+        // Iteration 0 uses the pre-captured initial screens (grid mode) for zero added latency.
+        List<UiaElement> currentElements = [];
+        string winTitle = "";
+        Dictionary<int, (double X, double Y)> elementMap = [];
+
+        for (int iter = 0; iter < MaxIterations; iter++)
+        {
+            ct.ThrowIfCancellationRequested();
+            onStatus(iter == 0 ? "thinking…" : $"step {iter + 1}…");
+
+            // Show overlay step indicator after the first iteration.
+            if (iter > 0)
+                onUi(() => overlay?.ShowMessage($"step {iter + 1}", 1));
+
+            // Context = conversation history (prior sessions) + loop history (this task).
+            var context = conversationHistory.Concat(loopMessages).ToList();
+
+            bool hasSom = currentElements.Count > 0;
+            string systemPrompt = buildPrompt(hasSom);
+
+            // Build the manifest text when SoM elements are present.
+            string manifest = hasSom
+                ? UiaScan.BuildManifest(currentElements, winTitle)
+                : "";
+
+            // Observation text injected as the user message for iterations 2+.
+            // The goal is repeated every iteration so conversation history doesn't override it.
+            // In SoM mode the manifest is appended so the LLM has element names alongside the image.
+            string observationBase = iter == 0
+                ? goal
+                : $"observation: the previous action completed. " +
+                  $"your current task is still: \"{goal}\". " +
+                  $"check the updated screenshot. if that task is now fully satisfied, " +
+                  $"emit [DONE] immediately. only continue if a strictly required step " +
+                  $"to complete exactly that task — and nothing else — has not yet happened.";
+
+            string userText = hasSom
+                ? $"{observationBase}\n\n{manifest}"
+                : observationBase;
+
+            var images = currentScreens
+                .Select(s => new LlmImage(s.Jpeg, "image/jpeg", s.Label))
+                .ToList();
+
+            // Stream this iteration; TTS hears each chunk as it arrives.
+            var chunker = new TtsChunker(tts);
+            string fullResponse = await llm.StreamChatAsync(
+                userText, images, context, systemPrompt,
+                onDelta: d => chunker.Push(d),
+                ct: ct);
+            ct.ThrowIfCancellationRequested();
+            chunker.Flush();
+
+            // Wait for TTS to finish speaking the narration BEFORE executing actions.
+            // Without this gate the actions race ahead while the user is still hearing
+            // the previous sentence — after a few iterations TTS lags by multiple steps.
+            await WaitForTtsIdleAsync(tts, ct);
+            ct.ThrowIfCancellationRequested();
+
+            Log.Info($"[Loop {iter + 1}/{MaxIterations}] {Trunc(fullResponse)}");
+
+            // Check terminal tags before executing actions (execution still happens).
+            var doneM  = DoneRx().Match(fullResponse);
+            var askM   = AskRx().Match(fullResponse);
+            var stuckM = StuckRx().Match(fullResponse);
+
+            // Execute real action tags (TYPE, KEY, CLICK, OPEN, …).
+            // DONE/ASK/STUCK are registered as no-ops so ProcessAsync harmlessly visits them.
+            var actx = new ActionContext
+            {
+                Screens    = currentScreens,
+                Overlay    = overlay,
+                OnUi       = onUi,
+                ElementMap = elementMap.Count > 0 ? elementMap : null,
+            };
+            await actions.ProcessAsync(fullResponse, actx);
+
+            if (doneM.Success)
+                return new AgentResult(doneM.Groups[1].Value.Trim(), null, false);
+
+            if (askM.Success)
+            {
+                // Show the question in the overlay so the user can read it.
+                var q = askM.Groups[1].Value.Trim();
+                onUi(() => overlay?.ShowMessage(q, 8));
+                return new AgentResult("", q, false);
+            }
+
+            if (stuckM.Success)
+                return new AgentResult(stuckM.Groups[1].Value.Trim(), null, false);
+
+            // Store this exchange as text-only loop history (images are always re-sent fresh).
+            loopMessages.Add(new ChatMessage("user", userText));
+            loopMessages.Add(new ChatMessage("assistant", StripControlTags(fullResponse)));
+
+            // Trim to keep token budget manageable.
+            if (loopMessages.Count > MaxLoopHistoryPairs * 2)
+                loopMessages.RemoveRange(0, loopMessages.Count - MaxLoopHistoryPairs * 2);
+
+            // Run UIA scan concurrently with the settle delay so it costs zero extra wall-clock time.
+            // The scan is typically < 300 ms; the delay is 400 ms — it finishes before we capture.
+            var scanTask   = Task.Run(() => UiaScan.Scan(), ct);
+            await Task.Delay(SettleDelay, ct);
+            ct.ThrowIfCancellationRequested();
+
+            var scanResult    = await scanTask;
+            currentElements   = scanResult.Elements;
+            winTitle          = scanResult.WindowTitle;
+            elementMap        = BuildElementMap(currentElements);
+
+            // Re-capture with SoM badges when UIA found elements; fall back to grid otherwise.
+            currentScreens = currentElements.Count > 0
+                ? ScreenCapture.CaptureAll(currentElements)
+                : ScreenCapture.CaptureAll();
+        }
+
+        return new AgentResult(
+            "i hit my step limit — press the button and tell me to keep going if you'd like.",
+            null,
+            HitLimit: true);
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────────
+
+    private static Dictionary<int, (double X, double Y)> BuildElementMap(List<UiaElement> elements) =>
+        elements.ToDictionary(
+            e => e.Id,
+            e => ((e.Bounds.Left + e.Bounds.Right) / 2.0, (e.Bounds.Top + e.Bounds.Bottom) / 2.0));
+
+    /// <summary>
+    /// Returns immediately if TTS is already silent; otherwise awaits the next
+    /// Idle event.  Guards against the race where IsBusy flips between the check
+    /// and the subscription by re-checking after hooking the event.
+    /// </summary>
+    private static Task WaitForTtsIdleAsync(ITextToSpeech tts, CancellationToken ct)
+    {
+        if (!tts.IsBusy) return Task.CompletedTask;
+
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        void OnIdle()
+        {
+            tts.Idle -= OnIdle;
+            tcs.TrySetResult();
+        }
+
+        tts.Idle += OnIdle;
+
+        // Re-check after subscribing: Idle may have fired between the first IsBusy
+        // check and the += above, meaning we'd wait forever without this guard.
+        if (!tts.IsBusy)
+        {
+            tts.Idle -= OnIdle;
+            return Task.CompletedTask;
+        }
+
+        ct.Register(() =>
+        {
+            tts.Idle -= OnIdle;
+            tcs.TrySetCanceled(ct);
+        });
+
+        return tcs.Task;
+    }
+
+    private static string StripControlTags(string s) =>
+        ControlTagRx().Replace(s, "").Trim();
+
+    private static string Trunc(string s, int n = 120) =>
+        s.Length <= n ? s : s[..n] + "…";
+
+    [GeneratedRegex(@"\[DONE:([^\]]*)\]",  RegexOptions.IgnoreCase)]
+    private static partial Regex DoneRx();
+
+    [GeneratedRegex(@"\[ASK:([^\]]*)\]",   RegexOptions.IgnoreCase)]
+    private static partial Regex AskRx();
+
+    [GeneratedRegex(@"\[STUCK:([^\]]*)\]", RegexOptions.IgnoreCase)]
+    private static partial Regex StuckRx();
+
+    [GeneratedRegex(@"\[(DONE|ASK|STUCK):[^\]]*\]", RegexOptions.IgnoreCase)]
+    private static partial Regex ControlTagRx();
+}

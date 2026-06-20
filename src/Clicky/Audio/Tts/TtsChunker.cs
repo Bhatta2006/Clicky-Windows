@@ -27,10 +27,15 @@ public sealed class TtsChunker
 
             if ((c == ' ' || c == '\n') && _buffer.Length >= 2)
             {
-                char prev = _buffer[^2];
-                int words = CountWords(_buffer);
-                if ((prev is '.' or '?' or '!') && words >= 8) Flush();
-                else if (words >= 20) Flush();
+                char prev  = _buffer[^2];
+                int  words = CountWords(_buffer);
+                // Flush on any complete sentence (3+ words) so Sarvam synthesis
+                // starts during LLM streaming rather than after the full response.
+                // Without this, short agent narrations ("opening chrome for you.")
+                // sit in the buffer until the explicit Flush() call, adding
+                // unnecessary Sarvam API round-trip latency before audio begins.
+                if ((prev is '.' or '?' or '!') && words >= 3) Flush();
+                else if (words >= 15) Flush();
             }
         }
     }

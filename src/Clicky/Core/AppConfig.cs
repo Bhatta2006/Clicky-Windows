@@ -48,6 +48,10 @@ public static class AppConfig
     public static string NvidiaModel => Get("NVIDIA_MODEL", "moonshotai/kimi-k2.6");
     public static string NvidiaBaseUrl => Get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1");
 
+    // Nebius AI Studio — OpenAI-compatible (/v1/chat/completions).
+    public static string NebiusApiKey => Get("NEBIUS_API_KEY", "");
+    public static string NebiusModel  => Get("NEBIUS_MODEL", "");
+
     /// <summary>Optional Cloudflare Worker proxy base URL. Empty = call Gemini directly.</summary>
     public static string WorkerBaseUrl => Get("WORKER_BASE_URL", "");
 
@@ -82,6 +86,7 @@ public static class AppConfig
         if (!string.IsNullOrEmpty(OpenRouterApiKey)) yield return "openrouter";
         if (!string.IsNullOrEmpty(GeminiApiKey)) yield return "gemini";
         if (!string.IsNullOrEmpty(NvidiaApiKey)) yield return "nvidia";
+        if (!string.IsNullOrEmpty(NebiusApiKey)) yield return "nebius";
         if (!string.IsNullOrEmpty(CustomApiKey) && !string.IsNullOrEmpty(CustomBaseUrl)) yield return "custom";
     }
 
@@ -106,6 +111,7 @@ public static class AppConfig
             "gemini-2.0-flash",
             "gemini-1.5-pro",
             "gemini-1.5-flash"),
+        "nebius" => WithDefaultFirst(NebiusModel),
         "custom" => WithDefaultFirst(CustomModel),
         _ => Array.Empty<string>(),
     };
