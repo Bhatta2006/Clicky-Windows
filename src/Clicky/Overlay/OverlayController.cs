@@ -152,7 +152,10 @@ public sealed class OverlayController
     }
 
     // ── Drawing (physical desktop coords) ────────────────────────────────────────
-    private static TimeSpan DrawTtl => TimeSpan.FromSeconds(6);
+    // Zero = permanent: drawings stay until [CLEAR] is explicitly called.
+    // This lets multi-step drawings (e.g. trees built across several tags) accumulate
+    // without earlier strokes vanishing before later ones are added.
+    private static TimeSpan DrawTtl => TimeSpan.Zero;
 
     public Task DrawLineAsync(double x1, double y1, double x2, double y2)
         => DispatchDrawAsync(async () =>
@@ -214,6 +217,19 @@ public sealed class OverlayController
     }
 
     public void DrawCurve(IReadOnlyList<(double X, double Y)> pts) => _ = DrawCurveAsync(pts);
+
+    public Task DrawNodeAsync(double physCX, double physCY, double physR, string label)
+        => DispatchDrawAsync(async () =>
+        {
+            await FlyToInternalAsync(physCX, physCY, null);
+            var win = FindWindow(physCX, physCY);
+            if (win is null) return;
+            var local = win.PhysicalToLocal(physCX, physCY);
+            await win.DrawNodeAnimated(local, physR / win.DpiScale, label, DrawTtl);
+        }, "DrawNode");
+
+    public void DrawNode(double physCX, double physCY, double physR, string label)
+        => _ = DrawNodeAsync(physCX, physCY, physR, label);
 
     /// <summary>Marshal an async draw action to the UI dispatcher, pinning the cursor for the full duration.</summary>
     private Task DispatchDrawAsync(Func<Task> action, string name)

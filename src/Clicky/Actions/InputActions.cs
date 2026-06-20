@@ -54,7 +54,7 @@ public sealed partial class ScrollAction : IAction
         if (pt is null) return;
         int n     = int.Parse(m.Groups[4].Value);
         int delta = m.Groups[3].Value.Equals("up", StringComparison.OrdinalIgnoreCase) ? n : -n;
-        await InputSynth.VirtualScrollAsync((int)pt.Value.X, (int)pt.Value.Y, delta);
+        await InputSynth.DirectScrollAsync((int)pt.Value.X, (int)pt.Value.Y, delta);
     }
 }
 

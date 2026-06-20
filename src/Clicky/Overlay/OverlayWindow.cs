@@ -463,6 +463,57 @@ public sealed class OverlayWindow : Window
         return tcs.Task;
     }
 
+    /// <summary>
+    /// Draw a labeled circle node centered at <paramref name="center"/> with
+    /// <paramref name="radius"/> (local DIU). The circle and label scale from the
+    /// center with a spring overshoot. Used by [DRAW:NODE:cx,cy,r:label] for trees/graphs.
+    /// </summary>
+    public Task DrawNodeAnimated(Point center, double radius, string label, TimeSpan ttl)
+    {
+        var grid = new Grid
+        {
+            Width  = radius * 2,
+            Height = radius * 2,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new ScaleTransform(0, 0),
+        };
+        Canvas.SetLeft(grid, center.X - radius);
+        Canvas.SetTop(grid,  center.Y - radius);
+
+        grid.Children.Add(new Ellipse
+        {
+            Stroke = Blue(), StrokeThickness = 2.5,
+            Fill   = new SolidColorBrush(Color.FromArgb(45, 0x33, 0x80, 0xFF)),
+            Effect = Glow(),
+        });
+
+        if (!string.IsNullOrWhiteSpace(label))
+        {
+            grid.Children.Add(new TextBlock
+            {
+                Text = label,
+                Foreground  = Brushes.White,
+                FontSize    = Math.Clamp(radius * 0.55, 9, 18),
+                FontWeight  = FontWeights.SemiBold,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+                VerticalAlignment   = System.Windows.VerticalAlignment.Center,
+            });
+        }
+
+        AddAnnotationRaw(grid, ttl);
+
+        double dur = Math.Clamp(radius * 2 / DrawPixelsPerSec, DrawMinSec, DrawMaxSec);
+        var tcs  = new TaskCompletionSource();
+        var ease = new BackEase { Amplitude = 0.3, EasingMode = EasingMode.EaseOut };
+        var sc   = (ScaleTransform)grid.RenderTransform;
+        var sx   = new DoubleAnimation(0, 1, TimeSpan.FromSeconds(dur)) { EasingFunction = ease };
+        var sy   = new DoubleAnimation(0, 1, TimeSpan.FromSeconds(dur)) { EasingFunction = ease };
+        sx.Completed += (_, _) => tcs.TrySetResult();
+        sc.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+        sc.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
+        return tcs.Task;
+    }
+
     // ── Sync draw primitives (kept for back-compat with non-animated callers) ────
 
     public void DrawLineLocal(Point a, Point b, TimeSpan ttl)

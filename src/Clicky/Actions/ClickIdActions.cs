@@ -29,7 +29,7 @@ public sealed partial class ClickIdAction : IAction
         if (ctx.Overlay is not null)
             await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
         await Task.Delay(180);
-        await InputSynth.VirtualClickAsync((int)pt.X, (int)pt.Y);
+        await InputSynth.DirectClickAsync((int)pt.X, (int)pt.Y);
     }
 }
 
@@ -49,7 +49,7 @@ public sealed partial class RightClickIdAction : IAction
         if (ctx.Overlay is not null)
             await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
         await Task.Delay(180);
-        await InputSynth.VirtualClickAsync((int)pt.X, (int)pt.Y, MouseButton.Right);
+        await InputSynth.DirectClickAsync((int)pt.X, (int)pt.Y, MouseButton.Right);
     }
 }
 
@@ -69,7 +69,7 @@ public sealed partial class DoubleClickIdAction : IAction
         if (ctx.Overlay is not null)
             await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
         await Task.Delay(180);
-        await InputSynth.VirtualDoubleClickAsync((int)pt.X, (int)pt.Y);
+        await InputSynth.DirectDoubleClickAsync((int)pt.X, (int)pt.Y);
     }
 }
 
@@ -89,7 +89,7 @@ public sealed partial class ScrollIdAction : IAction
         if (!IdResolver.TryGet(m.Groups[1].Value, ctx, out var pt)) return;
         int steps = int.Parse(m.Groups[3].Value);
         int delta = m.Groups[2].Value.Equals("up", StringComparison.OrdinalIgnoreCase) ? steps : -steps;
-        await InputSynth.VirtualScrollAsync((int)pt.X, (int)pt.Y, delta);
+        await InputSynth.DirectScrollAsync((int)pt.X, (int)pt.Y, delta);
     }
 }
 

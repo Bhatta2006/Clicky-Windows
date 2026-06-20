@@ -25,7 +25,7 @@ public sealed partial class ClickAction : IAction
         if (ctx.Overlay is not null)
             await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
         await Task.Delay(180); // dwell: user sees cursor at target before click fires
-        await InputSynth.VirtualClickAsync((int)pt.X, (int)pt.Y);
+        await InputSynth.DirectClickAsync((int)pt.X, (int)pt.Y);
     }
 }
 
@@ -45,7 +45,7 @@ public sealed partial class RightClickAction : IAction
         if (ctx.Overlay is not null)
             await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
         await Task.Delay(180);
-        await InputSynth.VirtualClickAsync((int)pt.X, (int)pt.Y, MouseButton.Right);
+        await InputSynth.DirectClickAsync((int)pt.X, (int)pt.Y, MouseButton.Right);
     }
 }
 
@@ -65,7 +65,7 @@ public sealed partial class DoubleClickAction : IAction
         if (ctx.Overlay is not null)
             await ctx.Overlay.FlyToAsync(pt.X, pt.Y, null);
         await Task.Delay(180);
-        await InputSynth.VirtualDoubleClickAsync((int)pt.X, (int)pt.Y);
+        await InputSynth.DirectDoubleClickAsync((int)pt.X, (int)pt.Y);
     }
 }
 

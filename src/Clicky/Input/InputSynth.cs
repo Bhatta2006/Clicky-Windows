@@ -180,7 +180,46 @@ public static class InputSynth
             Log.Warn($"SendInput scroll failed (err {Marshal.GetLastWin32Error()})");
     }
 
-    // ── Virtual input (no real cursor movement) ───────────────────────────────
+    // ── Direct input (instant cursor placement + real SendInput) ─────────────
+    // Use these after FlyToAsync has already provided visual feedback.
+    // Unlike VirtualClickAsync (PostMessage), these work in every app — Chrome,
+    // Edge, Electron, UWP, elevated win32, etc.
+
+    public static async Task DirectClickAsync(int x, int y, MouseButton button = MouseButton.Left)
+    {
+        MoveCursor(x, y);
+        await Task.Delay(40);
+        Press(button, down: true);
+        await Task.Delay(20);
+        Press(button, down: false);
+    }
+
+    public static async Task DirectDoubleClickAsync(int x, int y)
+    {
+        MoveCursor(x, y);
+        await Task.Delay(40);
+        Press(MouseButton.Left, down: true);
+        await Task.Delay(20);
+        Press(MouseButton.Left, down: false);
+        await Task.Delay(60);
+        Press(MouseButton.Left, down: true);
+        await Task.Delay(20);
+        Press(MouseButton.Left, down: false);
+    }
+
+    public static async Task DirectScrollAsync(int physX, int physY, int delta)
+    {
+        MoveCursor(physX, physY);
+        await Task.Delay(30);
+        var inp = new INPUT { type = INPUT_MOUSE };
+        inp.U.mi.mouseData = (uint)(delta * 120);
+        inp.U.mi.dwFlags   = MOUSEEVENTF_WHEEL;
+        var arr = new[] { inp };
+        if (SendInput(1, arr, Marshal.SizeOf<INPUT>()) == 0)
+            Log.Warn($"SendInput scroll failed (err {Marshal.GetLastWin32Error()})");
+    }
+
+    // ── Virtual input (PostMessage — kept for callers that need no cursor move) ─
 
     /// <summary>
     /// Click at physical coordinates using PostMessage — the real system cursor

@@ -84,8 +84,9 @@ public static class SystemPrompt
         annotation tags (visual only, combine freely with [DONE]):
           [POINT:x,y:label]    — fly cursor to a spot. always place LAST.
           [DRAW:LINE/ARROW/RECT/ELLIPSE/CURVE:...]
+          [DRAW:NODE:cx,cy,r:label] — labeled circle node (for trees / graphs).
           [HIGHLIGHT:x,y,w,h]
-          [CLEAR]
+          [CLEAR]              — erase all drawings and highlights.
 
         exit tags (end the loop — combine freely with annotation tags):
           [DONE:brief summary]  — emit the INSTANT the stated goal is literally done.
@@ -101,10 +102,30 @@ public static class SystemPrompt
           emit both [POINT] and [DONE] in the SAME response for pointing/finding requests.
         - never decide what the user "probably wants next." if ambiguous, use [ASK].
 
-        drawing — renders are NOT in your screenshots:
-        - [DRAW:*] and [HIGHLIGHT] render on an overlay that is EXCLUDED from screen capture.
-          you will never see your own drawings in the screenshots — do NOT re-draw waiting for
-          visual confirmation. emit [DONE] immediately after drawing.
+        drawing — annotations are PERMANENT until you call [CLEAR]:
+        - [DRAW:*] and [HIGHLIGHT] render on an overlay you cannot see in screenshots.
+          do NOT re-draw waiting for visual confirmation — emit [DONE] when done.
+        - drawings PERSIST between turns. to add more shapes, just emit new tags.
+          to start a fresh drawing, emit [CLEAR] first, then draw.
+        - to draw a binary tree (recommended layout):
+          1. pick a drawing area (e.g. center X = half of screen width, start Y = 120).
+          2. emit ALL [DRAW:LINE:...] edges FIRST, then [DRAW:NODE:...] nodes on top.
+             this way nodes cleanly cover the edge endpoints.
+          3. level spacing: ~130-150px between each row.
+             at each level, divide the available width evenly among the nodes at that level.
+          4. use radius 28 for nodes; adjust if the tree has many levels.
+          example layout (7-node complete tree, center X=640, usable width ~900px):
+            level 0 root  : cx=640, cy=120
+            level 1 (2)   : cx=440, cy=270   cx=840, cy=270
+            level 2 (4)   : cx=340, cy=420   cx=540, cy=420   cx=740, cy=420   cx=940, cy=420
+          edges: [DRAW:LINE:640,120,440,270] [DRAW:LINE:640,120,840,270]
+                 [DRAW:LINE:440,270,340,420] [DRAW:LINE:440,270,540,420]
+                 [DRAW:LINE:840,270,740,420] [DRAW:LINE:840,270,940,420]
+          nodes: [DRAW:NODE:640,120,28:1]
+                 [DRAW:NODE:440,270,28:2] [DRAW:NODE:840,270,28:3]
+                 [DRAW:NODE:340,420,28:4] [DRAW:NODE:540,420,28:5]
+                 [DRAW:NODE:740,420,28:6] [DRAW:NODE:940,420,28:7]
+          scale all coordinates to the actual screen dimensions you see in the screenshot.
 
         loops — do not repeat yourself:
         - if the previous loop already took an action, do NOT emit the same action again.

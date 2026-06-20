@@ -22,6 +22,9 @@ public sealed class GlobalHotkey : IDisposable
     public event Action? Pressed;
     public event Action? Released;
 
+    /// <summary>Fired on every Escape key-down. Clicky uses this as a global stop/clear button.</summary>
+    public event Action? EscapePressed;
+
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_KEYUP = 0x0101;
@@ -34,6 +37,7 @@ public sealed class GlobalHotkey : IDisposable
     private const int VK_RMENU = 0xA5;   // right Alt
     private const int VK_CONTROL = 0x11;
     private const int VK_MENU = 0x12;    // Alt
+    private const int VK_ESCAPE = 0x1B;
 
     private readonly LowLevelKeyboardProc _proc;  // kept alive to avoid GC of the delegate
     private IntPtr _hookId = IntPtr.Zero;
@@ -64,6 +68,7 @@ public sealed class GlobalHotkey : IDisposable
         UnhookWindowsHookEx(_hookId);
         _hookId = IntPtr.Zero;
         _ctrlDown = _altDown = _chordActive = false;
+        EscapePressed = null;
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -82,6 +87,9 @@ public sealed class GlobalHotkey : IDisposable
                 else if (IsAlt(vk)) _altDown = isDown;
 
                 EvaluateChord();
+
+                if (isDown && vk == VK_ESCAPE)
+                    EscapePressed?.Invoke();
             }
         }
         return CallNextHookEx(_hookId, nCode, wParam, lParam);

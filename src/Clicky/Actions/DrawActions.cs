@@ -103,6 +103,42 @@ public sealed partial class DrawCurveAction : IAction
     }
 }
 
+/// <summary>
+/// [DRAW:NODE:cx,cy,r:label] — draw a labeled circle node centered at (cx,cy) with radius r.
+/// Draws an outlined, semi-transparent circle with white text inside. Ideal for tree nodes.
+/// Edges ([DRAW:LINE:...]) should be emitted BEFORE nodes so nodes cover the endpoints.
+/// </summary>
+public sealed partial class DrawNodeAction : IAction
+{
+    public string Name => "draw-node";
+    public string PromptSpec =>
+        "[DRAW:NODE:cx,cy,r:label] — labeled circle node at center (cx,cy) with radius r. " +
+        "e.g. [DRAW:NODE:400,200,28:root]. emit edges before nodes so nodes cover endpoints.";
+    public Regex Pattern => Rx();
+    [GeneratedRegex(@"\[DRAW:NODE:(\d+),(\d+),(\d+):([^\]:]+)(?::screen(\d+))?\]", RegexOptions.IgnoreCase)]
+    private static partial Regex Rx();
+
+    public Task ExecuteAsync(Match m, ActionContext ctx)
+    {
+        int? sc = ActionParse.Group(m, 5);
+        int cx = int.Parse(m.Groups[1].Value);
+        int cy = int.Parse(m.Groups[2].Value);
+        int r  = int.Parse(m.Groups[3].Value);
+        string label = m.Groups[4].Value.Trim();
+
+        // Convert bounding box to properly scale center and radius to physical pixels.
+        var box = ctx.RectToPhysical(cx - r, cy - r, r * 2, r * 2, sc);
+        if (box is not { } b) return Task.CompletedTask;
+
+        double physCX = b.X + b.W / 2;
+        double physCY = b.Y + b.H / 2;
+        double physR  = b.W / 2;
+
+        ctx.OnUi(() => ctx.Overlay?.DrawNode(physCX, physCY, physR, label));
+        return Task.CompletedTask;
+    }
+}
+
 /// <summary>[CLEAR] — remove all on-screen drawings/highlights.</summary>
 public sealed partial class ClearAction : IAction
 {

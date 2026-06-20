@@ -94,6 +94,7 @@ public sealed class CompanionManager
             .Register(new DrawRectAction())
             .Register(new DrawEllipseAction())
             .Register(new DrawCurveAction())
+            .Register(new DrawNodeAction())
             .Register(new ClearAction())
             // keyboard & timing (Phase 1 agent)
             .Register(new TypeAction())
@@ -113,8 +114,9 @@ public sealed class CompanionManager
 
         _overlay = new OverlayController();
 
-        _hotkey.Pressed += OnHotkeyPressed;
+        _hotkey.Pressed  += OnHotkeyPressed;
         _hotkey.Released += OnHotkeyReleased;
+        _hotkey.EscapePressed += OnEscapePressed;
         _hotkey.Start();
 
         _audio.PowerLevel += level => OnUi(() => _overlay?.SetPower(level));
@@ -146,8 +148,9 @@ public sealed class CompanionManager
     {
         Log.Info("CompanionManager stopping…");
         try { _pipelineCts?.Cancel(); } catch { }
-        _hotkey.Pressed -= OnHotkeyPressed;
+        _hotkey.Pressed  -= OnHotkeyPressed;
         _hotkey.Released -= OnHotkeyReleased;
+        _hotkey.EscapePressed -= OnEscapePressed;
         _hotkey.Dispose();
         _audio.Dispose();
         _overlay?.Stop();
@@ -202,6 +205,15 @@ public sealed class CompanionManager
         var cts = new CancellationTokenSource();
         _pipelineCts = cts;
         _ = Task.Run(() => RunPipelineAsync(pcm, cts.Token));
+    }
+
+    private void OnEscapePressed()
+    {
+        // Global stop: cancel any in-flight pipeline, silence TTS, wipe drawings, go idle.
+        try { _pipelineCts?.Cancel(); } catch { }
+        _tts.Stop();
+        _overlay?.ClearAnnotations();
+        BackToIdle();
     }
 
     // ── Pipeline (background) ──────────────────────────────────────────────────
