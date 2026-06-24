@@ -52,7 +52,8 @@ public sealed partial class AgentLoop
         Action<Action> onUi,
         Action<string> onStatus,
         CancellationToken ct,
-        Func<string, string>? startBackgroundTask = null)
+        Func<string, string>? startBackgroundTask = null,
+        Action<bool>? setAgentMode = null)
     {
         var loopMessages   = new List<ChatMessage>();
         var currentScreens = initialScreens;
@@ -116,11 +117,12 @@ public sealed partial class AgentLoop
             string observationBase = iter == 0
                 ? goal
                 : $"{(pendingWarning != null ? pendingWarning + "\n" : "")}" +
-                  $"observation: your last action went through. " +
-                  $"the goal is still: \"{goal}\". " +
-                  $"look at the updated screenshot. if the goal is genuinely complete, emit " +
-                  $"[DONE] now. otherwise keep going — take the next step that moves it forward. " +
-                  $"don't stop half-done, and don't repeat an action that already happened.";
+                  $"observation: the screen has been updated after your last action. " +
+                  $"the original goal was: \"{goal}\". " +
+                  $"IMPORTANT: if the goal is ALREADY COMPLETE or was a simple question you already answered, " +
+                  $"you MUST emit [DONE:brief summary] immediately — do NOT repeat your previous answer " +
+                  $"and do NOT take another action unless something is genuinely unfinished. " +
+                  $"only continue if there is a concrete next step that has not been done yet.";
             pendingWarning = null;
 
             string userText = hasSom
@@ -153,6 +155,14 @@ public sealed partial class AgentLoop
             var askM   = AskRx().Match(fullResponse);
             var stuckM = StuckRx().Match(fullResponse);
 
+            bool hasRealActions = HasAnyRealAction(fullResponse);
+
+            // Pin the virtual cursor only while executing actions + settle wait.
+            // This keeps the cursor freely following the mouse during thinking/speaking,
+            // and only locks it when Clicky is actively clicking/typing on screen.
+            if (hasRealActions)
+                setAgentMode?.Invoke(true);
+
             // Execute real action tags (TYPE, KEY, CLICK, OPEN, …).
             // DONE/ASK/STUCK are registered as no-ops so ProcessAsync harmlessly visits them.
             var actx = new ActionContext
@@ -166,10 +176,14 @@ public sealed partial class AgentLoop
             await actions.ProcessAsync(fullResponse, actx);
 
             if (doneM.Success)
+            {
+                setAgentMode?.Invoke(false);
                 return new AgentResult(doneM.Groups[1].Value.Trim(), null, false);
+            }
 
             if (askM.Success)
             {
+                setAgentMode?.Invoke(false);
                 // Show the question in the overlay so the user can read it.
                 var q = askM.Groups[1].Value.Trim();
                 onUi(() => overlay?.ShowMessage(q, 8));
@@ -177,7 +191,24 @@ public sealed partial class AgentLoop
             }
 
             if (stuckM.Success)
+            {
+                setAgentMode?.Invoke(false);
                 return new AgentResult(stuckM.Groups[1].Value.Trim(), null, false);
+            }
+
+            // No-action-means-done: if the LLM responded with zero real action tags
+            // AND no terminal tag, it was a pure conversational answer (Q&A, explanation).
+            // Treat as implicit [DONE] — prevents the loop from re-asking the same question.
+            if (!hasRealActions)
+            {
+                setAgentMode?.Invoke(false);
+                // Use the full spoken text as the summary (strip any stray control tags).
+                string implicitSummary = StripControlTags(fullResponse);
+                if (implicitSummary.Length > 200)
+                    implicitSummary = implicitSummary[..200] + "…";
+                Log.Info($"[Loop {iter + 1}] No action tags — implicit DONE.");
+                return new AgentResult(implicitSummary, null, false);
+            }
 
             // Store this exchange as text-only loop history (images are always re-sent fresh).
             loopMessages.Add(new ChatMessage("user", userText));
@@ -191,6 +222,9 @@ public sealed partial class AgentLoop
             DxgiChangeDetector.ResetChangeDetection();
             var scanTask = Task.Run(() => UiaScan.Scan(), ct);
             await DxgiChangeDetector.WaitForSettleAsync(ct, SettleIdleMs, SettleMaxMs);
+
+            // Unpin cursor after settle — it will smoothly drift back to the real mouse.
+            setAgentMode?.Invoke(false);
             ct.ThrowIfCancellationRequested();
 
             var scanResult  = await scanTask;
@@ -315,6 +349,18 @@ public sealed partial class AgentLoop
     // Matches [CLICK:], [RCLICK:], [DCLICK:], [CLICKID:], [RCLICKID:], [DCLICKID:], [DRAG:]
     [GeneratedRegex(@"\[((R|D)?CLICK(ID)?|DRAG):", RegexOptions.IgnoreCase)]
     private static partial Regex ClickActionRx();
+
+    /// <summary>
+    /// Returns true when the response contains ANY real (state-changing) action tag.
+    /// Excludes annotation-only tags (DRAW, POINT, HIGHLIGHT, CLEAR) and terminal tags
+    /// (DONE, ASK, STUCK) — those don't count as "real actions" for loop continuation.
+    /// </summary>
+    private static bool HasAnyRealAction(string response) => RealActionRx().IsMatch(response);
+
+    [GeneratedRegex(
+        @"\[(?:CLICKID|RCLICKID|DCLICKID|SCROLLID|CLICK|RCLICK|DCLICK|SCROLL|DRAG|TYPE|KEY|OPEN|WAIT|BG):",
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RealActionRx();
 
     /// <summary>
     /// Extracts the first real action tag from a response as a fingerprint string.

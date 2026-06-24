@@ -290,7 +290,8 @@ public sealed class CompanionManager
                     onUi:                OnUi,
                     onStatus:            s => OnUi(() => SetStatus(s)),
                     ct:                  ct,
-                    startBackgroundTask: req => _background.Start(req).Title);
+                    startBackgroundTask: req => _background.Start(req).Title,
+                    setAgentMode:        pin => OnUi(() => _overlay?.SetAgentMode(pin)));
             }
             finally
             {
@@ -399,9 +400,9 @@ public sealed class CompanionManager
         OnUi(() =>
         {
             _overlay?.SetVoiceState(state);
-            // Lock virtual cursor to last target while agent is working so it doesn't
-            // drift back to the real mouse between steps.
-            _overlay?.SetAgentMode(state == VoiceState.Responding);
+            // NOTE: cursor pinning (SetAgentMode) is now handled surgically inside
+            // AgentLoop — only during action execution + settle, not the entire
+            // Responding phase. This keeps the cursor free-flowing while thinking.
         });
     }
 
