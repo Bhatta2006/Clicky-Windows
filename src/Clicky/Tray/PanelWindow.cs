@@ -46,6 +46,12 @@ public sealed class PanelWindow : Window
     private TextBox _logBox = null!;
     private bool _logVisible;
 
+    // Custom provider config section (visible only when "Custom" brain is selected).
+    private Border _customSection = null!;
+    private TextBox _customUrlBox = null!;
+    private TextBox _customModelBox = null!;
+    private TextBox _customKeyBox = null!;
+
     private static (string Label, string Brain)[] Brains() =>
         AppConfig.AvailableBrains().Select(b => (Friendly(b), b)).ToArray();
 
@@ -167,6 +173,11 @@ public sealed class PanelWindow : Window
         stack.Children.Add(_modelCombo);
         PopulateModels();
 
+        // Custom provider config (visible only when "Custom" brain is active).
+        _customSection = BuildCustomSection();
+        stack.Children.Add(_customSection);
+        SyncCustomSection();
+
         // Start with Windows.
         var autoStart = new CheckBox
         {
@@ -258,6 +269,7 @@ public sealed class PanelWindow : Window
         Top = wa.Bottom - ActualHeight;
         SyncBrainButtons();
         PopulateModels();
+        SyncCustomSection();
     }
 
     private void SelectBrain(string brain)
@@ -265,6 +277,7 @@ public sealed class PanelWindow : Window
         _manager.SetBrain(brain);
         SyncBrainButtons();
         PopulateModels();
+        SyncCustomSection();
     }
 
     private ComboBox BuildModelCombo()
@@ -322,6 +335,138 @@ public sealed class PanelWindow : Window
             b.Background = new SolidColorBrush(sel ? Accent : Rgb(0x17, 0x19, 0x18));
             b.Foreground = new SolidColorBrush(sel ? Colors.White : TextSecondary);
         }
+    }
+
+    // ── Custom provider section ──────────────────────────────────────────────
+
+    private Border BuildCustomSection()
+    {
+        var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = "CUSTOM PROVIDER", FontSize = 10, FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(TextSecondary), Margin = new Thickness(0, 0, 0, 6),
+        });
+
+        // Base URL
+        stack.Children.Add(ConfigLabel("Base URL"));
+        _customUrlBox = ConfigTextBox(AppConfig.CustomBaseUrl);
+        stack.Children.Add(_customUrlBox);
+
+        // Model
+        stack.Children.Add(ConfigLabel("Model"));
+        _customModelBox = ConfigTextBox(AppConfig.CustomModel);
+        stack.Children.Add(_customModelBox);
+
+        // API Key (masked)
+        stack.Children.Add(ConfigLabel("API Key"));
+        _customKeyBox = ConfigTextBox(MaskKey(AppConfig.CustomApiKey));
+        _customKeyBox.GotFocus += (_, _) =>
+        {
+            // Unmask on focus so the user can edit.
+            if (_customKeyBox.Text == MaskKey(AppConfig.CustomApiKey))
+                _customKeyBox.Text = AppConfig.CustomApiKey;
+            _customKeyBox.SelectAll();
+        };
+        _customKeyBox.LostFocus += (_, _) =>
+        {
+            // Re-mask if unchanged or blank.
+            var raw = _customKeyBox.Text.Trim();
+            if (string.IsNullOrEmpty(raw))
+                _customKeyBox.Text = MaskKey(AppConfig.CustomApiKey);
+            else if (raw != AppConfig.CustomApiKey)
+                _customKeyBox.Text = MaskKey(raw);
+            else
+                _customKeyBox.Text = MaskKey(raw);
+        };
+        stack.Children.Add(_customKeyBox);
+
+        // Apply button
+        var apply = new Button
+        {
+            Content = "Apply",
+            Foreground = new SolidColorBrush(Colors.White),
+            Background = new SolidColorBrush(Accent),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(14, 5, 14, 5),
+            Margin = new Thickness(0, 8, 0, 0),
+            Cursor = System.Windows.Input.Cursors.Hand,
+            FontSize = 12,
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        apply.Click += (_, _) => ApplyCustomProvider();
+        stack.Children.Add(apply);
+
+        return new Border
+        {
+            Child = stack,
+            Visibility = Visibility.Collapsed,
+            Background = new SolidColorBrush(Rgb(0x14, 0x16, 0x15)),
+            BorderBrush = new SolidColorBrush(BorderSubtle),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10),
+            Margin = new Thickness(0, 0, 0, 10),
+        };
+    }
+
+    private void SyncCustomSection()
+    {
+        bool isCustom = _manager.CurrentBrain == "custom";
+        _customSection.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+        if (isCustom)
+        {
+            _customUrlBox.Text = AppConfig.CustomBaseUrl;
+            _customModelBox.Text = AppConfig.CustomModel;
+            _customKeyBox.Text = MaskKey(AppConfig.CustomApiKey);
+        }
+    }
+
+    private void ApplyCustomProvider()
+    {
+        var url = _customUrlBox.Text.Trim();
+        var model = _customModelBox.Text.Trim();
+        // Only update the key if the user actually changed it (not masked).
+        var keyText = _customKeyBox.Text.Trim();
+        if (!string.IsNullOrEmpty(keyText) && !keyText.Contains('•'))
+            AppConfig.Set("API_KEY_FROM_CUSTOM_PROVIDER", keyText);
+
+        if (!string.IsNullOrEmpty(url)) AppConfig.Set("CUSTOM_PROVIDER_BASE_URL", url);
+        if (!string.IsNullOrEmpty(model)) AppConfig.Set("CUSTOM_PROVIDER_MODEL", model);
+
+        // Recreate the LLM client with the updated config.
+        _manager.SetBrain("custom");
+        SyncBrainButtons();
+        PopulateModels();
+        SyncCustomSection();
+    }
+
+    private static TextBlock ConfigLabel(string text) => new()
+    {
+        Text = text, FontSize = 11,
+        Foreground = new SolidColorBrush(TextSecondary),
+        Margin = new Thickness(0, 4, 0, 3),
+    };
+
+    private static TextBox ConfigTextBox(string initialValue) => new()
+    {
+        Text = initialValue,
+        FontSize = 12,
+        FontFamily = new FontFamily("Consolas"),
+        Foreground = new SolidColorBrush(TextPrimary),
+        Background = new SolidColorBrush(Rgb(0x0C, 0x0E, 0x0D)),
+        BorderBrush = new SolidColorBrush(BorderSubtle),
+        BorderThickness = new Thickness(1),
+        Padding = new Thickness(6, 4, 6, 4),
+        Margin = new Thickness(0, 0, 0, 2),
+    };
+
+    private static string MaskKey(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return "";
+        if (key.Length <= 8) return new string('•', key.Length);
+        return key[..4] + new string('•', Math.Min(key.Length - 8, 20)) + key[^4..];
     }
 
     private void OnStatusChanged(string status)

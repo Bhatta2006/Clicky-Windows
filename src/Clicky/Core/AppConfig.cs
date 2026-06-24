@@ -150,6 +150,12 @@ public static class AppConfig
         return string.IsNullOrEmpty(env) ? fallback : env;
     }
 
+    /// <summary>
+    /// Update a config value at runtime (e.g. from the panel UI). The new value
+    /// is stored in-memory only — it does NOT persist to the .env file.
+    /// </summary>
+    public static void Set(string key, string value) => _values[key] = value;
+
     public static int GetInt(string key, int fallback)
         => int.TryParse(Get(key, ""), out var n) ? n : fallback;
 
