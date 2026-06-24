@@ -30,6 +30,7 @@ public sealed class CompanionManager
     private readonly AudioCapture _audio = new();
     private readonly ITranscriber _stt;
     private ILlmClient _llm;
+    private ILlmClient _visionLlm;
     private readonly ITextToSpeech _tts;
 
     private readonly List<ChatMessage> _history = new();
@@ -63,6 +64,7 @@ public sealed class CompanionManager
         _stt = Providers.CreateStt();
         _tts = Providers.CreateTts();
         _llm = Providers.CreateLlm(Settings.SelectedBrain);
+        _visionLlm = Providers.CreateLlm(Settings.SelectedEyes);
         ApplySavedModel();
 
         // Background fleet gets its OWN fresh LLM client per worker (the foreground
@@ -79,7 +81,7 @@ public sealed class CompanionManager
     private ILlmClient MakeBackgroundLlm()
     {
         var client = Providers.CreateLlm(CurrentBrain);
-        var saved = Settings.GetModel(CurrentBrain, client.Model);
+        var saved = Settings.GetModel("Brain", CurrentBrain, client.Model);
         if (!string.IsNullOrWhiteSpace(saved)) client.Model = saved;
         return client;
     }
@@ -90,11 +92,17 @@ public sealed class CompanionManager
     /// <summary>The model id the active brain is currently using.</summary>
     public string CurrentModel => _llm.Model;
 
+    public string CurrentEyes => Providers.ResolveBrain(Settings.SelectedEyes);
+    public string CurrentEyesModel => _visionLlm.Model;
+
     // Restore the user's last model choice for the active brain (if any).
     private void ApplySavedModel()
     {
-        var saved = Settings.GetModel(CurrentBrain, _llm.Model);
-        if (!string.IsNullOrWhiteSpace(saved)) _llm.Model = saved;
+        var savedBrain = Settings.GetModel("Brain", CurrentBrain, _llm.Model);
+        if (!string.IsNullOrWhiteSpace(savedBrain)) _llm.Model = savedBrain;
+
+        var savedEyes = Settings.GetModel("Eyes", CurrentEyes, _visionLlm.Model);
+        if (!string.IsNullOrWhiteSpace(savedEyes)) _visionLlm.Model = savedEyes;
     }
 
     private static ActionRegistry BuildActions() =>
@@ -196,8 +204,15 @@ public sealed class CompanionManager
     public void SetModel(string model)
     {
         _llm.Model = model;
-        Settings.SetModel(CurrentBrain, model);
-        Log.Info($"Model → {model}");
+        Settings.SetModel("Brain", CurrentBrain, model);
+        Log.Info($"Brain Model → {model}");
+    }
+
+    public void SetEyesModel(string model)
+    {
+        _visionLlm.Model = model;
+        Settings.SetModel("Eyes", CurrentEyes, model);
+        Log.Info($"Eyes Model → {model}");
     }
 
     /// <summary>Switch the brain (LLM provider) at runtime from the panel.</summary>
@@ -207,6 +222,14 @@ public sealed class CompanionManager
         Settings.SelectedBrain = Providers.ResolveBrain(brain);
         ApplySavedModel();
         Log.Info($"Brain → {Settings.SelectedBrain} ({_llm.Model})");
+    }
+
+    public void SetEyes(string eyes)
+    {
+        _visionLlm = Providers.CreateLlm(eyes);
+        Settings.SelectedEyes = Providers.ResolveBrain(eyes);
+        ApplySavedModel();
+        Log.Info($"Eyes → {Settings.SelectedEyes} ({_visionLlm.Model})");
     }
 
     /// <summary>Invoked from the panel/tray Quit; App handles actual shutdown.</summary>
@@ -282,8 +305,10 @@ public sealed class CompanionManager
                     goal:                userText,
                     initialScreens:      screens,
                     conversationHistory: _history,
-                    llm:                 _llm,
+                    brainLlm:            _llm,
+                    visionLlm:           _visionLlm,
                     buildPrompt:         hasSom => SystemPrompt.Build(BuildCapabilities(), hasSom),
+                    buildVisionPrompt:   hasSom => SystemPrompt.BuildVisionPrompt(hasSom),
                     actions:             _actions,
                     tts:                 _tts,
                     overlay:             _overlay,

@@ -236,4 +236,26 @@ public static class SystemPrompt
             prompt += $"\n\n{capabilities}";
         return prompt;
     }
+
+    /// <summary>
+    /// Specialized prompt for the visual grounding (Eyes) module. Instructs it to find targets
+    /// and output a concise analysis without emitting action tags.
+    /// </summary>
+    public static string BuildVisionPrompt(bool hasSomElements = false)
+    {
+        string clickGuide = hasSomElements
+            ? $"{SomGuide}\n\n{CoordinateGuide}"
+            : CoordinateGuide;
+
+        return $"""
+            you are the visual grounding module for an ai agent. your job is to analyze the screen and provide a precise, concise visual analysis to the reasoning module.
+            the user's goal will be provided.
+
+            {clickGuide}
+
+            based on the user's goal and the current screen, briefly describe the relevant parts of the screen.
+            CRITICAL: identify the exact element IDs or grid coordinates that the reasoning module should interact with.
+            DO NOT output action tags (like [CLICKID:n] or [DONE:]). ONLY output your analysis and the recommended target IDs/coordinates. keep it under 3 sentences.
+            """;
+    }
 }

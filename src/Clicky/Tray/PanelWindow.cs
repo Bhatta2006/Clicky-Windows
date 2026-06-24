@@ -40,6 +40,8 @@ public sealed class PanelWindow : Window
     private Ellipse _statusDot = null!;
     private readonly List<Button> _brainButtons = new();
     private ComboBox _modelCombo = null!;
+    private readonly List<Button> _eyesButtons = new();
+    private ComboBox _eyesModelCombo = null!;
     private bool _suppressModelEvent;
     private Button _logToggle = null!;
     private Border _logSection = null!;
@@ -146,10 +148,32 @@ public sealed class PanelWindow : Window
             Margin = new Thickness(0, 0, 0, 10),
         });
 
-        // Brain (LLM provider) picker — lists providers that have an API key.
+        // EYES (Visual Grounding) picker
         stack.Children.Add(new TextBlock
         {
-            Text = "BRAIN", FontSize = 10, FontWeight = FontWeights.SemiBold,
+            Text = "EYES (Visual Grounding)", FontSize = 10, FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(TextSecondary), Margin = new Thickness(0, 0, 0, 6),
+        });
+        var eyesRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
+        foreach (var (label, eyes) in Brains())
+        {
+            var btn = PillButton(label, eyes == Settings.SelectedEyes);
+            btn.Click += (_, _) => SelectEyes(eyes);
+            btn.Tag = eyes;
+            _eyesButtons.Add(btn);
+            eyesRow.Children.Add(btn);
+        }
+        stack.Children.Add(eyesRow);
+
+        _eyesModelCombo = BuildEyesModelCombo();
+        stack.Children.Add(_eyesModelCombo);
+        
+        stack.Children.Add(Separator());
+
+        // BRAIN (Reasoning) picker
+        stack.Children.Add(new TextBlock
+        {
+            Text = "BRAIN (Reasoning)", FontSize = 10, FontWeight = FontWeights.SemiBold,
             Foreground = new SolidColorBrush(TextSecondary), Margin = new Thickness(0, 0, 0, 6),
         });
         var brainRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
@@ -163,14 +187,9 @@ public sealed class PanelWindow : Window
         }
         stack.Children.Add(brainRow);
 
-        // Model picker — lists the suggested models for the selected brain.
-        stack.Children.Add(new TextBlock
-        {
-            Text = "MODEL", FontSize = 10, FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(TextSecondary), Margin = new Thickness(0, 0, 0, 6),
-        });
         _modelCombo = BuildModelCombo();
         stack.Children.Add(_modelCombo);
+        
         PopulateModels();
 
         // Custom provider config (visible only when "Custom" brain is active).
@@ -280,6 +299,13 @@ public sealed class PanelWindow : Window
         SyncCustomSection();
     }
 
+    private void SelectEyes(string eyes)
+    {
+        _manager.SetEyes(eyes);
+        SyncBrainButtons();
+        PopulateModels();
+    }
+
     private ComboBox BuildModelCombo()
     {
         var cb = new ComboBox
@@ -292,7 +318,6 @@ public sealed class PanelWindow : Window
             Padding = new Thickness(8, 4, 8, 4),
         };
 
-        // Dark dropdown items to match the panel theme.
         var itemStyle = new Style(typeof(ComboBoxItem));
         itemStyle.Setters.Add(new Setter(ComboBoxItem.BackgroundProperty, new SolidColorBrush(PanelBg)));
         itemStyle.Setters.Add(new Setter(ComboBoxItem.ForegroundProperty, new SolidColorBrush(TextPrimary)));
@@ -307,23 +332,63 @@ public sealed class PanelWindow : Window
         return cb;
     }
 
+    private ComboBox BuildEyesModelCombo()
+    {
+        var cb = new ComboBox
+        {
+            Margin = new Thickness(0, 0, 0, 12),
+            Foreground = new SolidColorBrush(TextPrimary),
+            Background = new SolidColorBrush(Rgb(0x17, 0x19, 0x18)),
+            BorderBrush = new SolidColorBrush(BorderSubtle),
+            FontSize = 12,
+            Padding = new Thickness(8, 4, 8, 4),
+        };
+
+        var itemStyle = new Style(typeof(ComboBoxItem));
+        itemStyle.Setters.Add(new Setter(ComboBoxItem.BackgroundProperty, new SolidColorBrush(PanelBg)));
+        itemStyle.Setters.Add(new Setter(ComboBoxItem.ForegroundProperty, new SolidColorBrush(TextPrimary)));
+        itemStyle.Setters.Add(new Setter(ComboBoxItem.PaddingProperty, new Thickness(8, 5, 8, 5)));
+        cb.ItemContainerStyle = itemStyle;
+
+        cb.SelectionChanged += (_, _) =>
+        {
+            if (_suppressModelEvent) return;
+            if (cb.SelectedItem is string m) _manager.SetEyesModel(m);
+        };
+        return cb;
+    }
+
     // Fill the model picker with the current brain's models and select the active one.
     private void PopulateModels()
     {
-        var models = AppConfig.ModelsFor(_manager.CurrentBrain).ToList();
-        var current = _manager.CurrentModel;
-
-        // Always show whatever model is actually active, even if not in the list.
-        if (!string.IsNullOrEmpty(current) && !models.Contains(current))
-            models.Insert(0, current);
-
         _suppressModelEvent = true;
+
+        // Brain
+        var brainModels = AppConfig.ModelsFor(_manager.CurrentBrain).ToList();
+        var currentBrain = _manager.CurrentModel;
+        if (!string.IsNullOrEmpty(currentBrain) && !brainModels.Contains(currentBrain))
+            brainModels.Insert(0, currentBrain);
+
         _modelCombo.Items.Clear();
-        foreach (var m in models) _modelCombo.Items.Add(m);
-        _modelCombo.SelectedItem = current;
+        foreach (var m in brainModels) _modelCombo.Items.Add(m);
+        _modelCombo.SelectedItem = currentBrain;
         if (_modelCombo.SelectedIndex < 0 && _modelCombo.Items.Count > 0)
             _modelCombo.SelectedIndex = 0;
         _modelCombo.IsEnabled = _modelCombo.Items.Count > 0;
+
+        // Eyes
+        var eyesModels = AppConfig.ModelsFor(_manager.CurrentEyes).ToList();
+        var currentEyes = _manager.CurrentEyesModel;
+        if (!string.IsNullOrEmpty(currentEyes) && !eyesModels.Contains(currentEyes))
+            eyesModels.Insert(0, currentEyes);
+
+        _eyesModelCombo.Items.Clear();
+        foreach (var m in eyesModels) _eyesModelCombo.Items.Add(m);
+        _eyesModelCombo.SelectedItem = currentEyes;
+        if (_eyesModelCombo.SelectedIndex < 0 && _eyesModelCombo.Items.Count > 0)
+            _eyesModelCombo.SelectedIndex = 0;
+        _eyesModelCombo.IsEnabled = _eyesModelCombo.Items.Count > 0;
+
         _suppressModelEvent = false;
     }
 
@@ -332,6 +397,13 @@ public sealed class PanelWindow : Window
         foreach (var b in _brainButtons)
         {
             bool sel = (string)b.Tag == Settings.SelectedBrain;
+            b.Background = new SolidColorBrush(sel ? Accent : Rgb(0x17, 0x19, 0x18));
+            b.Foreground = new SolidColorBrush(sel ? Colors.White : TextSecondary);
+        }
+
+        foreach (var b in _eyesButtons)
+        {
+            bool sel = (string)b.Tag == Settings.SelectedEyes;
             b.Background = new SolidColorBrush(sel ? Accent : Rgb(0x17, 0x19, 0x18));
             b.Foreground = new SolidColorBrush(sel ? Colors.White : TextSecondary);
         }
