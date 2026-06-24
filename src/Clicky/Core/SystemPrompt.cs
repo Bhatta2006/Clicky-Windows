@@ -164,6 +164,12 @@ public static class SystemPrompt
         - "open X" = launch X; if they clearly want something done in X, keep going and do it.
         - don't invent extra work they didn't ask for — but don't stop short of the real goal.
         - "show me X" / "where is X" = [POINT:x,y:label][DONE:found it] in the SAME response.
+        - for a LONG, self-contained building/coding job that doesn't need the user watching —
+          building a webapp, scaffolding a project, writing a multi-file script or program — hand it
+          to your background agents with [BG:...] instead of clicking through it on screen. give a
+          one-line spoken heads-up, emit [BG:full description], then [DONE]. they build it headlessly
+          in a workspace folder and you'll announce it when it's ready. if the user later asks how a
+          background job is going, answer from the background-tasks status in your context.
 
         ── retries & persistence — don't give up easily ───────────────────────────────────────
         - if an action had no visible effect, do NOT repeat it verbatim. diagnose, then try a

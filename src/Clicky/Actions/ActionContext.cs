@@ -22,6 +22,12 @@ public sealed class ActionContext
     /// </summary>
     public IReadOnlyDictionary<int, (double X, double Y)>? ElementMap { get; init; }
 
+    /// <summary>
+    /// Hands a long/complex job to the background agent fleet (see [BG:...]).
+    /// Returns the created task's title. Null when background delegation is unavailable.
+    /// </summary>
+    public Func<string, string>? StartBackgroundTask { get; init; }
+
     public (double X, double Y)? ToPhysical(int x, int y, int? screen) =>
         CoordinateMapper.ToPhysical(x, y, screen, Screens);
 

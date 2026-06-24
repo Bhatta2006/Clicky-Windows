@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Windows.Threading;
 using Clicky.Actions;
 using Clicky.Audio;
 using Clicky.Audio.Stt;
 using Clicky.Audio.Tts;
+using Clicky.Core.Background;
 using Clicky.Input;
 using Clicky.Llm;
 using Clicky.Overlay;
@@ -33,6 +35,11 @@ public sealed class CompanionManager
     private readonly List<ChatMessage> _history = new();
     private readonly ActionRegistry _actions = BuildActions();
 
+    // Background agent fleet (headless builders) + queued spoken announcements
+    // for tasks that finish while we're busy with a foreground interaction.
+    private readonly BackgroundTaskManager _background;
+    private readonly ConcurrentQueue<BackgroundTask> _bgAnnounce = new();
+
     private OverlayController? _overlay;
     private PanelWindow? _panel;
     private CancellationTokenSource? _pipelineCts;
@@ -57,6 +64,24 @@ public sealed class CompanionManager
         _tts = Providers.CreateTts();
         _llm = Providers.CreateLlm(Settings.SelectedBrain);
         ApplySavedModel();
+
+        // Background fleet gets its OWN fresh LLM client per worker (the foreground
+        // _llm is single-threaded against the on-screen loop). Workers ask before
+        // running risky shell commands; completions are spoken when we're free.
+        _background = new BackgroundTaskManager(MakeBackgroundLlm)
+        {
+            ConfirmRisky = ConfirmRiskyCommand,
+        };
+        _background.TaskCompleted += OnBackgroundTaskCompleted;
+    }
+
+    // A standalone LLM client for a background worker, on the active brain + model.
+    private ILlmClient MakeBackgroundLlm()
+    {
+        var client = Providers.CreateLlm(CurrentBrain);
+        var saved = Settings.GetModel(CurrentBrain, client.Model);
+        if (!string.IsNullOrWhiteSpace(saved)) client.Model = saved;
+        return client;
     }
 
     /// <summary>The active brain (resolved to one that actually has a key).</summary>
@@ -103,6 +128,8 @@ public sealed class CompanionManager
             .Register(new WaitAction())
             // pointing (fly-to overlay animation)
             .Register(new PointAction())
+            // delegate long/complex builds to the headless background fleet
+            .Register(new DelegateAction())
             // agent loop control (no-ops; exist only to appear in system prompt)
             .Register(new DoneAction())
             .Register(new AskAction())
@@ -148,6 +175,7 @@ public sealed class CompanionManager
     {
         Log.Info("CompanionManager stopping…");
         try { _pipelineCts?.Cancel(); } catch { }
+        try { _background.CancelAll(); } catch { }
         _hotkey.Pressed  -= OnHotkeyPressed;
         _hotkey.Released -= OnHotkeyReleased;
         _hotkey.EscapePressed -= OnEscapePressed;
@@ -255,13 +283,14 @@ public sealed class CompanionManager
                     initialScreens:      screens,
                     conversationHistory: _history,
                     llm:                 _llm,
-                    buildPrompt:         hasSom => SystemPrompt.Build(_actions.BuildPromptSection(), hasSom),
+                    buildPrompt:         hasSom => SystemPrompt.Build(BuildCapabilities(), hasSom),
                     actions:             _actions,
                     tts:                 _tts,
                     overlay:             _overlay,
                     onUi:                OnUi,
                     onStatus:            s => OnUi(() => SetStatus(s)),
-                    ct:                  ct);
+                    ct:                  ct,
+                    startBackgroundTask: req => _background.Start(req).Title);
             }
             finally
             {
@@ -303,7 +332,65 @@ public sealed class CompanionManager
         if (State == VoiceState.Responding && !_loopRunning) BackToIdle();
     }
 
-    private void BackToIdle() => OnUi(() => { SetState(VoiceState.Idle); SetStatus("Ready"); });
+    private void BackToIdle() => OnUi(() =>
+    {
+        SetState(VoiceState.Idle);
+        SetStatus("Ready");
+        // A background task may have finished while we were busy — speak it now.
+        FlushBackgroundAnnouncements();
+    });
+
+    // ── Background agents ───────────────────────────────────────────────────────
+
+    // The live action list + a status block so the model can both delegate ([BG:])
+    // and report on running jobs when asked.
+    private string BuildCapabilities()
+    {
+        var caps = _actions.BuildPromptSection();
+        var status = _background.StatusReport();
+        return string.IsNullOrEmpty(status) ? caps : $"{caps}\n\n{status}";
+    }
+
+    // Fires on a background thread when a task finishes; queue it and try to speak.
+    private void OnBackgroundTaskCompleted(BackgroundTask task)
+    {
+        _bgAnnounce.Enqueue(task);
+        OnUi(FlushBackgroundAnnouncements);
+    }
+
+    // Speak any finished-task summaries — but only when we're idle and the voice is
+    // free, so we never talk over an in-progress on-screen response.
+    private void FlushBackgroundAnnouncements()
+    {
+        if (State != VoiceState.Idle || _tts.IsBusy) return;
+
+        bool spoke = false;
+        while (_bgAnnounce.TryDequeue(out var task))
+        {
+            string lead = task.Status == BgStatus.Done
+                ? $"heads up — your background task, {task.Title}, is done. "
+                : $"heads up — your background task, {task.Title}, didn't finish. ";
+            _tts.Enqueue(lead + task.Summary);
+            spoke = true;
+        }
+
+        // Animate the cursor while it speaks; OnTtsIdle resets us to Idle after.
+        if (spoke) SetState(VoiceState.Responding);
+    }
+
+    // Asked from a worker thread before a risky shell command runs.
+    private bool ConfirmRiskyCommand(string command)
+    {
+        if (!AppConfig.BgConfirmRisky) return true; // confirmation disabled → allow
+        return OnUiResult(() => System.Windows.MessageBox.Show(
+            $"A background task wants to run a potentially risky command:\n\n{command}\n\nAllow it?",
+            "Clicky — confirm command",
+            System.Windows.MessageBoxButton.YesNo,
+            System.Windows.MessageBoxImage.Warning) == System.Windows.MessageBoxResult.Yes);
+    }
+
+    private T OnUiResult<T>(Func<T> func) =>
+        _ui.CheckAccess() ? func() : _ui.Invoke(func);
 
     // ── State / status ─────────────────────────────────────────────────────────
     private void SetState(VoiceState state)

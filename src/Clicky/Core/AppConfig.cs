@@ -80,6 +80,22 @@ public static class AppConfig
 
     public static int MaxHistoryExchanges => GetInt("MAX_HISTORY_EXCHANGES", 10);
 
+    // ── Background agents ────────────────────────────────────────────────────────
+    /// <summary>Sandbox root for headless background tasks (default: Documents\ClickyWorkspace).</summary>
+    public static string WorkspaceDir => Get(
+        "CLICKY_WORKSPACE_DIR",
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ClickyWorkspace"));
+
+    /// <summary>Max worker agents running concurrently within one wave.</summary>
+    public static int BgMaxParallel => GetInt("CLICKY_BG_MAX_PARALLEL", 3);
+
+    /// <summary>Max reason→act→observe steps a single worker may take on a subtask.</summary>
+    public static int BgMaxSteps => GetInt("CLICKY_BG_MAX_STEPS", 24);
+
+    /// <summary>When true, background workers ask the user before running risky shell commands.</summary>
+    public static bool BgConfirmRisky =>
+        Get("CLICKY_BG_CONFIRM_RISKY", "true").Trim().ToLowerInvariant() != "false";
+
     /// <summary>Which brains have a usable API key (for the panel selector).</summary>
     public static IEnumerable<string> AvailableBrains()
     {

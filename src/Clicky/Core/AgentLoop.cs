@@ -51,7 +51,8 @@ public sealed partial class AgentLoop
         OverlayController? overlay,
         Action<Action> onUi,
         Action<string> onStatus,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, string>? startBackgroundTask = null)
     {
         var loopMessages   = new List<ChatMessage>();
         var currentScreens = initialScreens;
@@ -160,6 +161,7 @@ public sealed partial class AgentLoop
                 Overlay    = overlay,
                 OnUi       = onUi,
                 ElementMap = elementMap.Count > 0 ? elementMap : null,
+                StartBackgroundTask = startBackgroundTask,
             };
             await actions.ProcessAsync(fullResponse, actx);
 
