@@ -26,6 +26,7 @@ public sealed class ChatInputWindow : Window
     private static readonly Color CursorBlue = Color.FromRgb(0x33, 0x80, 0xFF);
 
     private readonly TextBox _input;
+    private IntPtr _hwnd;
     private Action<string>? _onSubmit;
 
     public ChatInputWindow()
@@ -64,6 +65,13 @@ public sealed class ChatInputWindow : Window
         };
 
         Deactivated += (_, _) => Hide();   // click-outside dismiss
+        SourceInitialized += OnSourceInitialized;
+    }
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        _hwnd = NativeOverlay.GetHwnd(this);
+        NativeOverlay.MakeCaptureExcludedPopup(_hwnd);
     }
 
     /// <summary>True while the chat box is on screen.</summary>
@@ -81,7 +89,11 @@ public sealed class ChatInputWindow : Window
 
         Show();   // realizes the HWND so DPI + size are available
 
-        double dpi = NativeOverlay.DpiScaleFor(NativeOverlay.GetHwnd(this));
+        if (_hwnd == IntPtr.Zero) _hwnd = NativeOverlay.GetHwnd(this);
+        NativeOverlay.MakeCaptureExcludedPopup(_hwnd);
+        NativeOverlay.BringToTop(_hwnd);
+
+        double dpi = NativeOverlay.DpiScaleFor(_hwnd);
         if (dpi <= 0) dpi = 1.0;
 
         // Anchor just below-right of the cursor, like the speech bubble.

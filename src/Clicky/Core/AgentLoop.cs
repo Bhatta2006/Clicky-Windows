@@ -44,8 +44,10 @@ public sealed partial class AgentLoop
         string goal,
         List<CapturedScreen> initialScreens,
         IReadOnlyList<ChatMessage> conversationHistory,
-        ILlmClient llm,
+        ILlmClient brainLlm,
+        ILlmClient visionLlm,
         Func<bool, string> buildPrompt,
+        Func<bool, string> buildVisionPrompt,
         ActionRegistry actions,
         ITextToSpeech tts,
         OverlayController? overlay,
@@ -133,10 +135,37 @@ public sealed partial class AgentLoop
                 .Select(s => new LlmImage(s.Jpeg, "image/jpeg", s.Label))
                 .ToList();
 
+            // --- NEW VISION STEP ---
+            string visionResponse = "";
+            try
+            {
+                onStatus(iter == 0 ? "looking…" : $"step {iter + 1} (looking)…");
+                string visionSystemPrompt = buildVisionPrompt(hasSom);
+                visionResponse = await visionLlm.StreamChatAsync(
+                    userText, images, Array.Empty<ChatMessage>(), visionSystemPrompt,
+                    onDelta: _ => { }, // Do not stream vision output to TTS
+                    ct: ct);
+                
+                ct.ThrowIfCancellationRequested();
+                string trunc = visionResponse.Length > 60 ? visionResponse[..60].Replace("\n", " ") + "..." : visionResponse.Replace("\n", " ");
+                Log.Info($"[Loop {iter + 1}] Vision analysis: {trunc}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"Vision model failed: {ex.Message}");
+                visionResponse = "[vision analysis failed - proceed with caution]";
+            }
+
+            // Prepare text for the brain model
+            string brainUserText = $"{userText}\n\n--- Visual Grounding Analysis ---\n{visionResponse}\n--------------------------------";
+            var emptyImages = new List<LlmImage>();
+
+            onStatus(iter == 0 ? "thinking…" : $"step {iter + 1} (thinking)…");
+
             // Stream this iteration; TTS hears each chunk as it arrives.
             var chunker = new TtsChunker(tts);
-            string fullResponse = await llm.StreamChatAsync(
-                userText, images, context, systemPrompt,
+            string fullResponse = await brainLlm.StreamChatAsync(
+                brainUserText, emptyImages, context, systemPrompt,
                 onDelta: d => chunker.Push(d),
                 ct: ct);
             ct.ThrowIfCancellationRequested();

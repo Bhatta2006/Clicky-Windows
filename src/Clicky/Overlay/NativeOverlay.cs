@@ -35,7 +35,21 @@ internal static class NativeOverlay
         ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         SetWindowLong(hwnd, GWL_EXSTYLE, ex);
 
-        // Keep Clicky's own overlay out of the screenshots it sends to the model.
+        ApplyCaptureExclusion(hwnd);
+    }
+
+    /// <summary>Make a focusable Clicky popup hidden from capture without making it click-through.</summary>
+    public static void MakeCaptureExcludedPopup(IntPtr hwnd)
+    {
+        int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+        ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        SetWindowLong(hwnd, GWL_EXSTYLE, ex);
+        ApplyCaptureExclusion(hwnd);
+    }
+
+    /// <summary>Keep Clicky's own windows out of screenshots and screen sharing.</summary>
+    public static void ApplyCaptureExclusion(IntPtr hwnd)
+    {
         try { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); } catch { }
     }
 

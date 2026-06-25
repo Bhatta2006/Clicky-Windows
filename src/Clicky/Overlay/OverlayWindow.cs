@@ -28,6 +28,7 @@ public sealed class OverlayWindow : Window
     public Rect MonitorBounds { get; }   // physical pixels on the virtual desktop
     public double DpiScale { get; private set; } = 1.0;
 
+    private IntPtr _hwnd;
     private readonly Canvas _root = new();
     public Canvas AnnotationLayer { get; } = new();
 
@@ -139,10 +140,10 @@ public sealed class OverlayWindow : Window
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
-        var hwnd = NativeOverlay.GetHwnd(this);
-        NativeOverlay.MakeOverlay(hwnd);
-        DpiScale = NativeOverlay.DpiScaleFor(hwnd);
-        NativeOverlay.PlaceAt(hwnd,
+        _hwnd = NativeOverlay.GetHwnd(this);
+        NativeOverlay.MakeOverlay(_hwnd);
+        DpiScale = NativeOverlay.DpiScaleFor(_hwnd);
+        NativeOverlay.PlaceAt(_hwnd,
             (int)MonitorBounds.X, (int)MonitorBounds.Y,
             (int)MonitorBounds.Width, (int)MonitorBounds.Height);
     }
@@ -252,6 +253,11 @@ public sealed class OverlayWindow : Window
     }
 
     public void ClearAnnotations() => AnnotationLayer.Children.Clear();
+
+    public void EnsureTopmost()
+    {
+        if (_hwnd != IntPtr.Zero) NativeOverlay.BringToTop(_hwnd);
+    }
 
     // ── Animated draw primitives (local DIU coords, called by OverlayController) ──
 
