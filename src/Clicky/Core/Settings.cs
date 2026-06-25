@@ -22,13 +22,19 @@ public static class Settings
         set => SetValue("SelectedBrain", value);
     }
 
-    /// <summary>Last chosen model for a given brain (stored as "Model_&lt;brain&gt;").
-    /// Returns <paramref name="fallback"/> when none has been chosen yet.</summary>
-    public static string GetModel(string brain, string fallback)
-        => GetString($"Model_{brain}", fallback);
+    public static string SelectedEyes
+    {
+        get => GetString("SelectedEyes", AppConfig.LlmProvider);
+        set => SetValue("SelectedEyes", value);
+    }
 
-    public static void SetModel(string brain, string model)
-        => SetValue($"Model_{brain}", model);
+    /// <summary>Last chosen model for a given role and provider (stored as "Model_&lt;role&gt;_&lt;provider&gt;").
+    /// Returns <paramref name="fallback"/> when none has been chosen yet.</summary>
+    public static string GetModel(string role, string provider, string fallback)
+        => GetString($"Model_{role}_{provider}", fallback);
+
+    public static void SetModel(string role, string provider, string model)
+        => SetValue($"Model_{role}_{provider}", model);
 
     private static string GetString(string name, string fallback)
     {

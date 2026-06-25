@@ -402,6 +402,7 @@ public sealed class OverlayController
             _active.SetMode(CursorMode.Hidden);
         _active = win;
 
+        win.EnsureTopmost();
         win.SetMode(mode);
         var local = win.PhysicalToLocal(physX, physY);
         win.MoveToLocal(local);
