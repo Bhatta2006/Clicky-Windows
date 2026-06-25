@@ -42,7 +42,13 @@ public sealed class CompanionManager
 
     private OverlayController? _overlay;
     private PanelWindow? _panel;
+    private ChatInputWindow? _chatWindow;
     private CancellationTokenSource? _pipelineCts;
+
+    // Esc-to-quit: three physical Escape presses within EscQuitWindowMs quits Clicky.
+    private long _lastEscTick;
+    private int _escStreak;
+    private const long EscQuitWindowMs = 1200;
     // True while AgentLoop is running; prevents OnTtsIdle from resetting state
     // to Idle between iterations (TTS goes silent after every step).
     private bool _loopRunning;
@@ -75,13 +81,12 @@ public sealed class CompanionManager
         _background.TaskCompleted += OnBackgroundTaskCompleted;
     }
 
-    // A standalone LLM client for a background worker, on the active brain + model.
-    private ILlmClient MakeBackgroundLlm()
+    // A function-invoking IChatClient for the background fleet, on the active brain + the
+    // user's saved model, with the worker iteration cap (CLICKY_BG_MAX_STEPS) applied.
+    private Microsoft.Extensions.AI.IChatClient MakeBackgroundLlm()
     {
-        var client = Providers.CreateLlm(CurrentBrain);
-        var saved = Settings.GetModel(CurrentBrain, client.Model);
-        if (!string.IsNullOrWhiteSpace(saved)) client.Model = saved;
-        return client;
+        var saved = Settings.GetModel(CurrentBrain, "");
+        return BackgroundLlm.Create(CurrentBrain, saved, AppConfig.BgMaxSteps);
     }
 
     /// <summary>The active brain (resolved to one that actually has a key).</summary>
@@ -144,6 +149,7 @@ public sealed class CompanionManager
         _hotkey.Pressed  += OnHotkeyPressed;
         _hotkey.Released += OnHotkeyReleased;
         _hotkey.EscapePressed += OnEscapePressed;
+        _hotkey.ChatHotkeyPressed += OnChatHotkey;
         _hotkey.Start();
 
         _audio.PowerLevel += level => OnUi(() => _overlay?.SetPower(level));
@@ -179,7 +185,9 @@ public sealed class CompanionManager
         _hotkey.Pressed  -= OnHotkeyPressed;
         _hotkey.Released -= OnHotkeyReleased;
         _hotkey.EscapePressed -= OnEscapePressed;
+        _hotkey.ChatHotkeyPressed -= OnChatHotkey;
         _hotkey.Dispose();
+        try { _chatWindow?.Close(); } catch { }
         _audio.Dispose();
         _overlay?.Stop();
         _tts.Idle -= OnTtsIdle;
@@ -237,14 +245,69 @@ public sealed class CompanionManager
 
     private void OnEscapePressed()
     {
+        // If the chat box is open, Escape just dismisses it — it must NOT cancel the
+        // pipeline or count toward the quit streak.
+        if (_chatWindow?.IsOpen == true)
+        {
+            _chatWindow.Hide();
+            _escStreak = 0;
+            return;
+        }
+
         // Global stop: cancel any in-flight pipeline, silence TTS, wipe drawings, go idle.
         try { _pipelineCts?.Cancel(); } catch { }
         _tts.Stop();
         _overlay?.ClearAnnotations();
         BackToIdle();
+
+        // Count rapid consecutive presses → quit on the third within the window.
+        long now = Environment.TickCount64;
+        _escStreak = (now - _lastEscTick <= EscQuitWindowMs) ? _escStreak + 1 : 1;
+        _lastEscTick = now;
+
+        if (_escStreak >= 3)
+        {
+            _escStreak = 0;
+            Log.Info("Esc ×3 — quitting Clicky.");
+            RequestQuit();
+        }
+        else if (_escStreak == 2)
+        {
+            _overlay?.ShowMessage("press esc again to quit", 1.2);
+        }
+    }
+
+    // ── Chat box (Ctrl+Shift+C) ────────────────────────────────────────────────
+    // Toggle a focusable text box near the virtual cursor. Typed queries run the
+    // full agent pipeline (capture → act → speak), identical to a spoken request.
+    private void OnChatHotkey() => OnUi(() =>
+    {
+        if (_chatWindow?.IsOpen == true) { _chatWindow.Hide(); return; }
+
+        _chatWindow ??= new ChatInputWindow();
+        var (x, y) = _overlay?.VirtualCursorPosition ?? (0, 0);
+        _chatWindow.ShowNear(x, y, StartTextQuery);
+    });
+
+    // Kick off the agent pipeline for a typed query (no audio / STT).
+    private void StartTextQuery(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+
+        // A new request always wins — interrupt anything in flight.
+        try { _pipelineCts?.Cancel(); } catch { }
+        _tts.Stop();
+        SetState(VoiceState.Processing);
+        SetStatus("Thinking…");
+        Log.Info($"Typed: {text}");
+
+        var cts = new CancellationTokenSource();
+        _pipelineCts = cts;
+        _ = Task.Run(() => RunTextPipelineAsync(text, cts.Token));
     }
 
     // ── Pipeline (background) ──────────────────────────────────────────────────
+    // Spoken input: transcribe + capture concurrently, then run the shared agent core.
     private async Task RunPipelineAsync(byte[] pcm, CancellationToken ct)
     {
         try
@@ -265,65 +328,85 @@ public sealed class CompanionManager
             var screens = await capTask;
             ct.ThrowIfCancellationRequested();
 
-            OnUi(() =>
-            {
-                SetState(VoiceState.Responding);
-                SetStatus("thinking…");
-                _overlay?.ClearAnnotations(); // wipe drawings/highlights from the previous task
-            });
+            await RunAgentCoreAsync(userText, screens, ct);
+        }
+        catch (OperationCanceledException) { Log.Info("Pipeline cancelled."); }
+        catch (Exception ex) { OnPipelineError(ex); }
+    }
 
-            // 3. Run the agent loop: model reasons → acts → observes, until [DONE].
-            // _loopRunning suppresses the OnTtsIdle→BackToIdle path for the duration.
-            _loopRunning = true;
-            AgentResult result;
-            try
-            {
-                result = await new AgentLoop().RunAsync(
-                    goal:                userText,
-                    initialScreens:      screens,
-                    conversationHistory: _history,
-                    llm:                 _llm,
-                    buildPrompt:         hasSom => SystemPrompt.Build(BuildCapabilities(), hasSom),
-                    actions:             _actions,
-                    tts:                 _tts,
-                    overlay:             _overlay,
-                    onUi:                OnUi,
-                    onStatus:            s => OnUi(() => SetStatus(s)),
-                    ct:                  ct,
-                    startBackgroundTask: req => _background.Start(req).Title,
-                    setAgentMode:        pin => OnUi(() => _overlay?.SetAgentMode(pin)));
-            }
-            finally
-            {
-                _loopRunning = false;
-            }
-
+    // Typed input (Ctrl+Shift+C): capture screens, then run the same agent core.
+    private async Task RunTextPipelineAsync(string userText, CancellationToken ct)
+    {
+        try
+        {
+            var screens = await Task.Run(ScreenCapture.CaptureAll, ct);
             ct.ThrowIfCancellationRequested();
 
-            // 4. Update conversation history with goal + agent summary.
-            _history.Add(new ChatMessage("user", userText));
-            _history.Add(new ChatMessage("assistant", result.Summary));
-            int max = AppConfig.MaxHistoryExchanges * 2;
-            if (_history.Count > max) _history.RemoveRange(0, _history.Count - max);
+            await RunAgentCoreAsync(userText, screens, ct);
+        }
+        catch (OperationCanceledException) { Log.Info("Pipeline cancelled."); }
+        catch (Exception ex) { OnPipelineError(ex); }
+    }
 
-            Log.Info($"Agent done — {result.Summary}");
+    // Shared core: reason → act → observe until done, then update history + speak.
+    // Used identically by spoken and typed input so they behave the same.
+    private async Task RunAgentCoreAsync(string userText, List<CapturedScreen> screens, CancellationToken ct)
+    {
+        OnUi(() =>
+        {
+            SetState(VoiceState.Responding);
+            SetStatus("thinking…");
+            _overlay?.ClearAnnotations(); // wipe drawings/highlights from the previous task
+        });
 
-            if (!_tts.IsBusy) BackToIdle();
-        }
-        catch (OperationCanceledException)
+        // Run the agent loop: model reasons → acts → observes, until [DONE].
+        // _loopRunning suppresses the OnTtsIdle→BackToIdle path for the duration.
+        _loopRunning = true;
+        AgentResult result;
+        try
         {
-            Log.Info("Pipeline cancelled.");
+            result = await new AgentLoop().RunAsync(
+                goal:                userText,
+                initialScreens:      screens,
+                conversationHistory: _history,
+                llm:                 _llm,
+                buildPrompt:         hasSom => SystemPrompt.Build(BuildCapabilities(), hasSom),
+                actions:             _actions,
+                tts:                 _tts,
+                overlay:             _overlay,
+                onUi:                OnUi,
+                onStatus:            s => OnUi(() => SetStatus(s)),
+                ct:                  ct,
+                startBackgroundTask: req => _background.Start(req).Title,
+                setAgentMode:        pin => OnUi(() => _overlay?.SetAgentMode(pin)));
         }
-        catch (Exception ex)
+        finally
         {
-            Log.Error("Pipeline error", ex);
-            OnUi(() =>
-            {
-                SetStatus("Error — try again");
-                ErrorOccurred?.Invoke(ex.Message);
-            });
-            BackToIdle();
+            _loopRunning = false;
         }
+
+        ct.ThrowIfCancellationRequested();
+
+        // Update conversation history with goal + agent summary.
+        _history.Add(new ChatMessage("user", userText));
+        _history.Add(new ChatMessage("assistant", result.Summary));
+        int max = AppConfig.MaxHistoryExchanges * 2;
+        if (_history.Count > max) _history.RemoveRange(0, _history.Count - max);
+
+        Log.Info($"Agent done — {result.Summary}");
+
+        if (!_tts.IsBusy) BackToIdle();
+    }
+
+    private void OnPipelineError(Exception ex)
+    {
+        Log.Error("Pipeline error", ex);
+        OnUi(() =>
+        {
+            SetStatus("Error — try again");
+            ErrorOccurred?.Invoke(ex.Message);
+        });
+        BackToIdle();
     }
 
     private void OnTtsIdle()

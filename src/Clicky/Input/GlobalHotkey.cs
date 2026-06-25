@@ -22,8 +22,14 @@ public sealed class GlobalHotkey : IDisposable
     public event Action? Pressed;
     public event Action? Released;
 
-    /// <summary>Fired on every Escape key-down. Clicky uses this as a global stop/clear button.</summary>
+    /// <summary>
+    /// Fired once per physical Escape press (auto-repeat is ignored). Clicky uses this as a global
+    /// stop/clear button, and counts rapid repeats to quit (Esc ×3).
+    /// </summary>
     public event Action? EscapePressed;
+
+    /// <summary>Fired once when the chat chord (Ctrl+Shift+C) is pressed. Toggles the chat box.</summary>
+    public event Action? ChatHotkeyPressed;
 
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
@@ -37,6 +43,10 @@ public sealed class GlobalHotkey : IDisposable
     private const int VK_RMENU = 0xA5;   // right Alt
     private const int VK_CONTROL = 0x11;
     private const int VK_MENU = 0x12;    // Alt
+    private const int VK_LSHIFT = 0xA0;
+    private const int VK_RSHIFT = 0xA1;
+    private const int VK_SHIFT = 0x10;
+    private const int VK_C = 0x43;
     private const int VK_ESCAPE = 0x1B;
 
     private readonly LowLevelKeyboardProc _proc;  // kept alive to avoid GC of the delegate
@@ -44,7 +54,10 @@ public sealed class GlobalHotkey : IDisposable
 
     private bool _ctrlDown;
     private bool _altDown;
+    private bool _shiftDown;
     private bool _chordActive;
+    private bool _escDown;       // edge latch — ignore Escape key-repeat
+    private bool _chatChordLatch; // edge latch — ignore Space key-repeat while the chord is held
 
     public GlobalHotkey()
     {
@@ -67,8 +80,10 @@ public sealed class GlobalHotkey : IDisposable
         if (_hookId == IntPtr.Zero) return;
         UnhookWindowsHookEx(_hookId);
         _hookId = IntPtr.Zero;
-        _ctrlDown = _altDown = _chordActive = false;
+        _ctrlDown = _altDown = _shiftDown = _chordActive = false;
+        _escDown = _chatChordLatch = false;
         EscapePressed = null;
+        ChatHotkeyPressed = null;
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -85,11 +100,27 @@ public sealed class GlobalHotkey : IDisposable
             {
                 if (IsCtrl(vk)) _ctrlDown = isDown;
                 else if (IsAlt(vk)) _altDown = isDown;
+                else if (IsShift(vk)) _shiftDown = isDown;
 
                 EvaluateChord();
 
-                if (isDown && vk == VK_ESCAPE)
-                    EscapePressed?.Invoke();
+                // Escape: fire once per physical press (ignore auto-repeat key-downs).
+                if (vk == VK_ESCAPE)
+                {
+                    if (isDown && !_escDown) { _escDown = true; EscapePressed?.Invoke(); }
+                    else if (isUp) _escDown = false;
+                }
+
+                // Chat chord: Ctrl+Shift+C, fired once on the C edge while both modifiers are held.
+                if (vk == VK_C)
+                {
+                    if (isDown && !_chatChordLatch && _ctrlDown && _shiftDown)
+                    {
+                        _chatChordLatch = true;
+                        ChatHotkeyPressed?.Invoke();
+                    }
+                    else if (isUp) _chatChordLatch = false;
+                }
             }
         }
         return CallNextHookEx(_hookId, nCode, wParam, lParam);
@@ -112,6 +143,7 @@ public sealed class GlobalHotkey : IDisposable
 
     private static bool IsCtrl(int vk) => vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL;
     private static bool IsAlt(int vk) => vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
+    private static bool IsShift(int vk) => vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT;
 
     public void Dispose() => Stop();
 

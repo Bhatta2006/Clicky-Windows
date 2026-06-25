@@ -52,8 +52,23 @@ public sealed class PanelWindow : Window
     private TextBox _customModelBox = null!;
     private TextBox _customKeyBox = null!;
 
-    private static (string Label, string Brain)[] Brains() =>
-        AppConfig.AvailableBrains().Select(b => (Friendly(b), b)).ToArray();
+    // The brain pill the user has selected in the panel. Usually mirrors
+    // Settings.SelectedBrain, but lets the user click "Custom" to reveal its config
+    // section BEFORE it has a key/url — otherwise the active brain never becomes custom
+    // (ResolveBrain bounces away from an unconfigured brain) and the section can't show.
+    private string _panelBrain = Settings.SelectedBrain;
+
+    // Always offer Custom so it can be configured from the panel, even when no key is
+    // set yet. Other brains are listed only when they have an API key.
+    private static (string Label, string Brain)[] Brains()
+    {
+        var brains = AppConfig.AvailableBrains().ToList();
+        if (!brains.Contains("custom")) brains.Add("custom");
+        return brains.Select(b => (Friendly(b), b)).ToArray();
+    }
+
+    private static bool CustomConfigured =>
+        !string.IsNullOrEmpty(AppConfig.CustomApiKey) && !string.IsNullOrEmpty(AppConfig.CustomBaseUrl);
 
     private static string Friendly(string b) => b switch
     {
@@ -155,7 +170,7 @@ public sealed class PanelWindow : Window
         var brainRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 10) };
         foreach (var (label, brain) in Brains())
         {
-            var btn = PillButton(label, brain == Settings.SelectedBrain);
+            var btn = PillButton(label, brain == _panelBrain);
             btn.Click += (_, _) => SelectBrain(brain);
             btn.Tag = brain;
             _brainButtons.Add(btn);
@@ -267,6 +282,7 @@ public sealed class PanelWindow : Window
         var wa = SystemParameters.WorkArea;
         Left = wa.Right - ActualWidth;
         Top = wa.Bottom - ActualHeight;
+        _panelBrain = Settings.SelectedBrain;
         SyncBrainButtons();
         PopulateModels();
         SyncCustomSection();
@@ -274,7 +290,12 @@ public sealed class PanelWindow : Window
 
     private void SelectBrain(string brain)
     {
-        _manager.SetBrain(brain);
+        _panelBrain = brain;
+        // Selecting Custom before it's configured just reveals its config section — don't
+        // switch the active brain yet (it would bounce back via ResolveBrain). Saving the
+        // custom config (ApplyCustomProvider) is what actually activates it.
+        if (brain != "custom" || CustomConfigured)
+            _manager.SetBrain(brain);
         SyncBrainButtons();
         PopulateModels();
         SyncCustomSection();
@@ -331,7 +352,7 @@ public sealed class PanelWindow : Window
     {
         foreach (var b in _brainButtons)
         {
-            bool sel = (string)b.Tag == Settings.SelectedBrain;
+            bool sel = (string)b.Tag == _panelBrain;
             b.Background = new SolidColorBrush(sel ? Accent : Rgb(0x17, 0x19, 0x18));
             b.Foreground = new SolidColorBrush(sel ? Colors.White : TextSecondary);
         }
@@ -413,7 +434,7 @@ public sealed class PanelWindow : Window
 
     private void SyncCustomSection()
     {
-        bool isCustom = _manager.CurrentBrain == "custom";
+        bool isCustom = _panelBrain == "custom";
         _customSection.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
         if (isCustom)
         {
@@ -436,6 +457,7 @@ public sealed class PanelWindow : Window
         if (!string.IsNullOrEmpty(model)) AppConfig.Set("CUSTOM_PROVIDER_MODEL", model);
 
         // Recreate the LLM client with the updated config.
+        _panelBrain = "custom";
         _manager.SetBrain("custom");
         SyncBrainButtons();
         PopulateModels();

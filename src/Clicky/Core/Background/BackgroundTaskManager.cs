@@ -1,7 +1,7 @@
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
-using Clicky.Llm;
+using Microsoft.Extensions.AI;
 
 namespace Clicky.Core.Background;
 
@@ -14,7 +14,7 @@ namespace Clicky.Core.Background;
 /// </summary>
 public sealed partial class BackgroundTaskManager
 {
-    private readonly Func<ILlmClient> _llmFactory;
+    private readonly Func<IChatClient> _llmFactory;
     private readonly List<BackgroundTask> _tasks = new();
     private readonly object _lock = new();
     private int _nextId = 1;
@@ -25,7 +25,7 @@ public sealed partial class BackgroundTaskManager
     /// <summary>Raised (on a background thread) when a task finishes — success or failure.</summary>
     public event Action<BackgroundTask>? TaskCompleted;
 
-    public BackgroundTaskManager(Func<ILlmClient> llmFactory) => _llmFactory = llmFactory;
+    public BackgroundTaskManager(Func<IChatClient> llmFactory) => _llmFactory = llmFactory;
 
     public BackgroundTask Start(string request)
     {

@@ -74,7 +74,7 @@ Ctrl+Alt held → GlobalHotkey (WH_KEYBOARD_LL)
                │     └── Repeat/No-effect detection ← loop safety guards
                ├── BackgroundTaskManager ← headless builder fleet
                │     ├── BackgroundOrchestrator ← planner → parallel workers → assessor
-               │     ├── WorkerAgent   ← file/shell/web tool tags per subtask
+               │     ├── WorkerAgent   ← MAF ChatClientAgent + structured file/shell/web tools
                │     └── SkillLibrary  ← loads skills/*/SKILL.md guidance
                └── OverlayController   ← per-monitor transparent WPF windows, virtual cursor
 ```
@@ -130,7 +130,7 @@ The WPF Dispatcher (UI thread) owns all windows and overlay. The hotkey callback
 Named mutex `"Clicky.Windows.SingleInstance.v1"` at startup — second launch exits silently.
 
 **Background agent fleet (headless builders)**
-For long/complex coding jobs ("build a react todo webapp") the foreground agent emits `[BG:task]` instead of clicking through it. `Core/Background/` runs a separate **headless** ReAct system: `BackgroundTaskManager` spawns a job in a sandboxed workspace (`Documents/ClickyWorkspace/<slug>-<id>`); `BackgroundOrchestrator` does **planner → parallel worker waves → assessor**; each `WorkerAgent` loops with file/shell/web **tool tags** (`[WRITE]`, `[RUN]`, `[FETCH]`, `[SEARCH]`, `[FINISH]`) rather than screen actions. `SkillLibrary` injects relevant `skills/*/SKILL.md` guidance into worker prompts. Risky shell commands are gated through a UI confirm dialog (`CompanionManager.ConfirmRiskyCommand`). Status is injected into the foreground prompt (`BuildCapabilities`) so Clicky can answer "how's it going?", and the final summary is spoken via TTS when the job finishes (`OnBackgroundTaskCompleted` → `FlushBackgroundAnnouncements`). Config: `CLICKY_WORKSPACE_DIR`, `CLICKY_BG_MAX_PARALLEL`, `CLICKY_BG_MAX_STEPS`, `CLICKY_BG_CONFIRM_RISKY`. Workers use their own LLM clients (`MakeBackgroundLlm`) — never the single-threaded foreground `_llm`.
+For long/complex coding jobs ("build a react todo webapp") the foreground agent emits `[BG:task]` instead of clicking through it. `Core/Background/` runs a separate **headless** fleet built on the **Microsoft Agent Framework** (`Microsoft.Agents.AI`) over `Microsoft.Extensions.AI`: `BackgroundTaskManager` spawns a job in a sandboxed workspace (`Documents/ClickyWorkspace/<slug>-<id>`); `BackgroundOrchestrator` does **planner → parallel worker waves → assessor**, where each role is a `ChatClientAgent`. The planner returns a **structured** subtask plan (`WorkerPlan` typed JSON via `RunAsync<T>`, with a single-subtask fallback if a model lacks structured output). Each `WorkerAgent` is a `ChatClientAgent` that does real work by **calling structured tools** — `write_file`, `append_file`, `read_file`, `list_dir`, `run_shell`, `fetch_url`, `web_search` (defined in `WorkerTools.cs` via `AIFunctionFactory.Create`, wrapping the reused `Workspace`/`ShellRunner`/`WebTools`). The reason→act→observe loop is driven by MEAI's `FunctionInvokingChatClient` and bounded per run by `MaximumIterationsPerRequest` (mapped from `CLICKY_BG_MAX_STEPS`), so workers can't spin forever. `SkillLibrary` injects relevant `skills/*/SKILL.md` guidance into worker prompts. Risky shell commands are gated **inside** `run_shell` via `ShellRunner.IsRisky()` → the UI confirm dialog (`CompanionManager.ConfirmRiskyCommand`). Status is injected into the foreground prompt (`BuildCapabilities`) so Clicky can answer "how's it going?", and the final summary is spoken via TTS when the job finishes (`OnBackgroundTaskCompleted` → `FlushBackgroundAnnouncements`). Config: `CLICKY_WORKSPACE_DIR`, `CLICKY_BG_MAX_PARALLEL`, `CLICKY_BG_MAX_STEPS`, `CLICKY_BG_CONFIRM_RISKY`. All five brains (OpenRouter/Gemini/Nvidia/Nebius/custom) are reached for background work through one OpenAI-compatible `IChatClient` (`BackgroundLlm.Create`) — **requires a tool-calling-capable model** — never the single-threaded foreground `_llm`.
 
 **Global Escape key**
 `GlobalHotkey` hooks the Escape key. When pressed: cancels any in-flight pipeline, stops TTS, clears all drawings/highlights, and returns to idle. Provides a universal interrupt at any point during operation.
@@ -151,7 +151,9 @@ For long/complex coding jobs ("build a react todo webapp") the foreground agent 
 | `src/Clicky/Core/Log.cs` | File logger + in-memory ring buffer + panel feed |
 | `src/Clicky/Core/Background/BackgroundTaskManager.cs` | Background job lifecycle, status reporting, TTS announcements |
 | `src/Clicky/Core/Background/BackgroundOrchestrator.cs` | Planner → parallel worker waves → assessor orchestration |
-| `src/Clicky/Core/Background/WorkerAgent.cs` | Headless ReAct with file/shell/web tool tags |
+| `src/Clicky/Core/Background/WorkerAgent.cs` | Headless MAF `ChatClientAgent` worker with structured file/shell/web tools |
+| `src/Clicky/Core/Background/WorkerTools.cs` | `AIFunction` tool defs (write_file/run_shell/…) wrapping Workspace/ShellRunner/WebTools |
+| `src/Clicky/Core/Background/BackgroundLlm.cs` | OpenAI-compatible `IChatClient` factory for the fleet (function-invoking, all 5 brains) |
 | `src/Clicky/Core/Background/SkillLibrary.cs` | Loads `skills/*/SKILL.md` guidance into worker prompts |
 | `src/Clicky/Core/Background/ShellRunner.cs` | Safe process execution with timeout for background workers |
 | `src/Clicky/Core/Background/WebTools.cs` | Fetch/search for background workers |
@@ -233,3 +235,5 @@ The system prompt section listing available actions is auto-generated from all r
 | Whisper.net.Runtime | 1.9.1 | Native runtime for Whisper.net |
 | Vortice.DXGI | 3.8.3 | Desktop Duplication API (dirty-rect settle) |
 | Vortice.Direct3D11 | 3.8.3 | D3D11 device for DXGI duplication |
+| Microsoft.Agents.AI | 1.11.0 | Agent Framework — background fleet agents + structured output |
+| Microsoft.Extensions.AI.OpenAI | 10.7.0 | OpenAI-compatible `IChatClient` + function invocation for background workers |

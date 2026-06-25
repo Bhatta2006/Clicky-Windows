@@ -31,6 +31,11 @@
     <!-- DXGI Desktop Duplication — hardware-accelerated dirty-rect settle detection -->
     <PackageReference Include="Vortice.DXGI"       Version="3.8.3" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <!-- Background builder fleet — Microsoft Agent Framework + Extensions.AI.
+         Structured tool/function calling replaces brittle text-tag parsing; the
+         OpenAI-compatible IChatClient adapter drives all 5 brains for background work. -->
+    <PackageReference Include="Microsoft.Agents.AI"            Version="1.11.0" />
+    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.7.0" />
   </ItemGroup>
 
 </Project>

@@ -84,6 +84,12 @@ public sealed class OverlayController
 
     public void SetPower(float level) => _power = level;
 
+    /// <summary>The virtual cursor's current position in physical desktop pixels — used to anchor the chat box.</summary>
+    public (double X, double Y) VirtualCursorPosition
+    {
+        get { EnsureInitialized(); return (_vx, _vy); }
+    }
+
     /// <summary>
     /// Called by CompanionManager to pin/unpin the virtual cursor from the real one.
     /// While active the cursor stays at the last action target; on deactivate it

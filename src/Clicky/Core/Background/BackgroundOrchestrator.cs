@@ -1,26 +1,28 @@
+using System.ComponentModel;
 using System.Text;
-using System.Text.RegularExpressions;
-using Clicky.Llm;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
 
 namespace Clicky.Core.Background;
 
 /// <summary>
 /// Coordinates the "multiple agents in harmony" part of a background task:
-///   1. PLAN   — one planner LLM call breaks the request into subtasks grouped in waves.
-///   2. EXECUTE— each wave's subtasks run as parallel <see cref="WorkerAgent"/>s (capped);
-///               later waves depend on earlier ones and run after them.
-///   3. ASSESS — a final LLM call reviews what was built and writes the spoken summary.
+///   1. PLAN   — a planner agent returns a STRUCTURED subtask list (typed JSON, not parsed text),
+///               grouped into sequential waves.
+///   2. EXECUTE— each wave's subtasks run as parallel <see cref="WorkerAgent"/>s (capped); later
+///               waves run after earlier ones and may build on their output.
+///   3. ASSESS — an assessor agent reviews what was built and writes the spoken summary.
+///
+/// Every role is a Microsoft Agent Framework agent over the background <see cref="IChatClient"/>.
 /// </summary>
-public sealed partial class BackgroundOrchestrator
+public sealed class BackgroundOrchestrator
 {
-    private readonly Func<ILlmClient> _llmFactory;
+    private readonly Func<IChatClient> _chatFactory;
     private readonly Func<string, bool>? _confirmRisky;
 
-    private sealed record Subtask(int Wave, string Title, string Instructions);
-
-    public BackgroundOrchestrator(Func<ILlmClient> llmFactory, Func<string, bool>? confirmRisky)
+    public BackgroundOrchestrator(Func<IChatClient> chatFactory, Func<string, bool>? confirmRisky)
     {
-        _llmFactory = llmFactory;
+        _chatFactory = chatFactory;
         _confirmRisky = confirmRisky;
     }
 
@@ -54,7 +56,7 @@ public sealed partial class BackgroundOrchestrator
                 await gate.WaitAsync(ct);
                 try
                 {
-                    var worker = new WorkerAgent(_llmFactory, _confirmRisky);
+                    var worker = new WorkerAgent(_chatFactory, _confirmRisky);
                     return await worker.RunAsync(task, st.Title, st.Instructions, skillGuidance, ct);
                 }
                 finally { gate.Release(); }
@@ -65,52 +67,59 @@ public sealed partial class BackgroundOrchestrator
 
         task.Status = BgStatus.Assessing;
         task.Note("reviewing the result…");
-        if (results.All(r => !r.Success))
+        // Only a total wipeout counts as failed; partial success is reported honestly by the assessor.
+        if (results.Count > 0 && results.All(r => !r.Success))
             task.Status = BgStatus.Failed;
 
         return await AssessAsync(task, results, ct);
     }
 
-    // ── Planning ────────────────────────────────────────────────────────────────
+    // ── Planning (structured output) ──────────────────────────────────────────────
+
+    private sealed record Subtask(int Wave, string Title, string Instructions);
 
     private async Task<List<Subtask>> PlanAsync(BackgroundTask task, CancellationToken ct)
     {
-        const string system = """
+        const string instructions = """
             you are a planning agent for an autonomous software-building system. break the user's
-            request into concrete engineering subtasks grouped into sequential WAVES.
+            request into concrete engineering subtasks grouped into sequential waves.
 
             - subtasks in the SAME wave are independent and run in parallel — they must not edit the
               same files or depend on each other.
             - later waves run after earlier ones and may build on their output.
-            - wave 1 usually scaffolds the project (create the folder structure / init the tooling).
+            - wave 1 usually scaffolds the project (folder structure / tooling init).
             - aim for 3–8 subtasks total. don't over-split; each subtask is a meaningful chunk a single
               agent can finish end to end.
-
-            output ONLY lines in EXACTLY this format, nothing else:
-            WAVE <number> :: <short subtask title> :: <detailed, self-contained instructions including the
-            exact files to create and any commands to run>
+            - each subtask's instructions must be detailed and self-contained: the exact files to create
+              and any commands to run.
             """;
 
-        var llm = _llmFactory();
-        string resp = await llm.StreamChatAsync(
-            $"request: {task.Request}\n\nproduce the wave plan now.",
-            new List<LlmImage>(), new List<ChatMessage>(), system,
-            onDelta: _ => { }, ct: ct);
-
-        var list = new List<Subtask>();
-        foreach (Match m in PlanLineRx().Matches(resp))
+        try
         {
-            int wave = int.TryParse(m.Groups[1].Value, out var w) ? w : 1;
-            var title = m.Groups[2].Value.Trim();
-            var instr = m.Groups[3].Value.Trim();
-            if (title.Length > 0) list.Add(new Subtask(wave, title, instr));
+            var planner = new ChatClientAgent(_chatFactory(), instructions: instructions, name: "planner");
+            var resp = await planner.RunAsync<WorkerPlan>(
+                $"request: {task.Request}\n\nproduce the wave plan now.",
+                serializerOptions: AIJsonUtilities.DefaultOptions,
+                cancellationToken: ct);
+
+            var list = (resp.Result?.Subtasks ?? new())
+                .Where(s => !string.IsNullOrWhiteSpace(s.Title))
+                .Select(s => new Subtask(s.Wave <= 0 ? 1 : s.Wave, s.Title.Trim(),
+                    string.IsNullOrWhiteSpace(s.Instructions) ? s.Title.Trim() : s.Instructions.Trim()))
+                .ToList();
+
+            if (list.Count > 0) return list;
+            Log.Warn("planner returned an empty plan — falling back to a single subtask.");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // Structured output unsupported by the model, or a transient error: degrade gracefully
+            // to a single worker that tackles the whole request rather than failing the job.
+            Log.Warn($"structured planning failed ({ex.Message}) — falling back to a single subtask.");
         }
 
-        // Fallback: if parsing produced nothing, do the whole thing as one subtask.
-        if (list.Count == 0)
-            list.Add(new Subtask(1, task.Title, task.Request));
-
-        return list;
+        return new List<Subtask> { new(1, task.Title, task.Request) };
     }
 
     // ── Assessment ──────────────────────────────────────────────────────────────
@@ -121,7 +130,7 @@ public sealed partial class BackgroundOrchestrator
         foreach (var r in results)
             sb.AppendLine($"- [{(r.Success ? "ok" : "incomplete")}] {r.Title}: {r.Summary}");
 
-        string system = """
+        const string instructions = """
             you are clicky, summarizing a finished background job for the user, spoken aloud through a
             text-to-speech voice. write 2–4 short, warm, lowercase sentences for the ear.
             - lead with what got built and whether it worked.
@@ -139,11 +148,9 @@ public sealed partial class BackgroundOrchestrator
 
         try
         {
-            var llm = _llmFactory();
-            string summary = await llm.StreamChatAsync(
-                user, new List<LlmImage>(), new List<ChatMessage>(), system,
-                onDelta: _ => { }, ct: ct);
-            summary = summary.Trim();
+            var assessor = new ChatClientAgent(_chatFactory(), instructions: instructions, name: "assessor");
+            var resp = await assessor.RunAsync(user, cancellationToken: ct);
+            var summary = (resp.Text ?? "").Trim();
             return summary.Length > 0
                 ? summary
                 : $"i finished working on that. it's in {task.Workspace.Root}.";
@@ -155,8 +162,23 @@ public sealed partial class BackgroundOrchestrator
             return $"i finished that build — it's in the folder {task.Workspace.Root}.";
         }
     }
+}
 
-    [GeneratedRegex(@"^\s*WAVE\s*(\d+)\s*::\s*(.+?)\s*::\s*(.+?)\s*$",
-        RegexOptions.Multiline | RegexOptions.IgnoreCase)]
-    private static partial Regex PlanLineRx();
+/// <summary>Structured plan the planner agent returns (typed JSON via the model's structured output).</summary>
+public sealed class WorkerPlan
+{
+    [Description("The full list of engineering subtasks needed to fulfil the request.")]
+    public List<PlanSubtask> Subtasks { get; set; } = new();
+}
+
+public sealed class PlanSubtask
+{
+    [Description("Wave number (1-based). Subtasks in the same wave run in parallel; later waves run after earlier ones.")]
+    public int Wave { get; set; } = 1;
+
+    [Description("Short subtask title, e.g. 'scaffold the vite project'.")]
+    public string Title { get; set; } = "";
+
+    [Description("Detailed, self-contained instructions: the exact files to create and any commands to run.")]
+    public string Instructions { get; set; } = "";
 }
