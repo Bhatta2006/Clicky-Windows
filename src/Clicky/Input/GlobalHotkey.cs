@@ -31,6 +31,9 @@ public sealed class GlobalHotkey : IDisposable
     /// <summary>Fired once when the chat chord (Ctrl+Shift+C) is pressed. Toggles the chat box.</summary>
     public event Action? ChatHotkeyPressed;
 
+    /// <summary>Fired once when the activate chord (Ctrl+Shift+S) is pressed. Starts Clicky listening.</summary>
+    public event Action? ActivateHotkeyPressed;
+
     private const int WH_KEYBOARD_LL = 13;
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_KEYUP = 0x0101;
@@ -47,6 +50,7 @@ public sealed class GlobalHotkey : IDisposable
     private const int VK_RSHIFT = 0xA1;
     private const int VK_SHIFT = 0x10;
     private const int VK_C = 0x43;
+    private const int VK_S = 0x53;
     private const int VK_ESCAPE = 0x1B;
 
     private readonly LowLevelKeyboardProc _proc;  // kept alive to avoid GC of the delegate
@@ -58,6 +62,7 @@ public sealed class GlobalHotkey : IDisposable
     private bool _chordActive;
     private bool _escDown;       // edge latch — ignore Escape key-repeat
     private bool _chatChordLatch; // edge latch — ignore Space key-repeat while the chord is held
+    private bool _activateChordLatch; // edge latch — Ctrl+Shift+S activate chord
 
     public GlobalHotkey()
     {
@@ -81,9 +86,10 @@ public sealed class GlobalHotkey : IDisposable
         UnhookWindowsHookEx(_hookId);
         _hookId = IntPtr.Zero;
         _ctrlDown = _altDown = _shiftDown = _chordActive = false;
-        _escDown = _chatChordLatch = false;
+        _escDown = _chatChordLatch = _activateChordLatch = false;
         EscapePressed = null;
         ChatHotkeyPressed = null;
+        ActivateHotkeyPressed = null;
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -120,6 +126,17 @@ public sealed class GlobalHotkey : IDisposable
                         ChatHotkeyPressed?.Invoke();
                     }
                     else if (isUp) _chatChordLatch = false;
+                }
+
+                // Activate chord: Ctrl+Shift+S, fired once on the S edge while both modifiers are held.
+                if (vk == VK_S)
+                {
+                    if (isDown && !_activateChordLatch && _ctrlDown && _shiftDown)
+                    {
+                        _activateChordLatch = true;
+                        ActivateHotkeyPressed?.Invoke();
+                    }
+                    else if (isUp) _activateChordLatch = false;
                 }
             }
         }

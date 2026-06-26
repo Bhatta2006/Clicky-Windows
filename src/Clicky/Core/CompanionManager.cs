@@ -161,6 +161,7 @@ public sealed class CompanionManager
         _hotkey.Released += OnHotkeyReleased;
         _hotkey.EscapePressed += OnEscapePressed;
         _hotkey.ChatHotkeyPressed += OnChatHotkey;
+        _hotkey.ActivateHotkeyPressed += OnActivateHotkey;
         _hotkey.Start();
 
         _audio.PowerLevel += level => OnUi(() => _overlay?.SetPower(level));
@@ -197,6 +198,7 @@ public sealed class CompanionManager
         _hotkey.Released -= OnHotkeyReleased;
         _hotkey.EscapePressed -= OnEscapePressed;
         _hotkey.ChatHotkeyPressed -= OnChatHotkey;
+        _hotkey.ActivateHotkeyPressed -= OnActivateHotkey;
         _hotkey.Dispose();
         _mouseHook.Dispose();
         try { _chatWindow?.Close(); } catch { }
@@ -309,6 +311,23 @@ public sealed class CompanionManager
         else if (_escStreak == 2)
         {
             _overlay?.ShowMessage("press esc again to quit", 1.2);
+        }
+    }
+
+    // ── Activate hotkey (Ctrl+Shift+S) ──────────────────────────────────────────
+    // Toggle push-to-talk: first press starts listening, second press (or Esc)
+    // stops recording and processes. Mirrors the Ctrl+Alt hold, but as a toggle.
+    private void OnActivateHotkey()
+    {
+        if (State == VoiceState.Listening)
+        {
+            // Already listening — stop recording and process (same as releasing Ctrl+Alt).
+            OnHotkeyReleased();
+        }
+        else
+        {
+            // Start listening (same as pressing Ctrl+Alt).
+            OnHotkeyPressed();
         }
     }
 
