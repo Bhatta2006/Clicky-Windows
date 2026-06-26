@@ -89,6 +89,27 @@ public static class ScreenCapture
         return result;
     }
 
+    /// <summary>
+    /// Grab a single rectangular region of the desktop (physical pixels) as a clean JPEG —
+    /// no coordinate grid, no badges, no downscale. Used for "Point &amp; Ask" focused crops:
+    /// one small <see cref="Graphics.CopyFromScreen(int,int,int,int,System.Drawing.Size)"/> of
+    /// just the region, so we never re-capture or recompress the whole screen. The overlay's
+    /// selection stroke is capture-excluded, so it never bleeds into the crop.
+    /// </summary>
+    public static (byte[] jpeg, int w, int h) CaptureRegion(Rectangle physical)
+    {
+        int w = Math.Max(1, physical.Width);
+        int h = Math.Max(1, physical.Height);
+
+        using var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmp))
+            g.CopyFromScreen(physical.X, physical.Y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+
+        using var ms = new MemoryStream();
+        bmp.Save(ms, JpegEncoder(), JpegParams());
+        return (ms.ToArray(), w, h);
+    }
+
     private static (byte[] jpeg, int w, int h) CaptureScreen(
         Rectangle bounds,
         IReadOnlyList<UiaElement>? elements)

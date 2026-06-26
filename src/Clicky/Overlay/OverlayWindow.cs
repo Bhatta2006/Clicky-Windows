@@ -252,7 +252,47 @@ public sealed class OverlayWindow : Window
         AddAnnotation(r, ttl);
     }
 
-    public void ClearAnnotations() => AnnotationLayer.Children.Clear();
+    public void ClearAnnotations()
+    {
+        AnnotationLayer.Children.Clear();
+        _selectionStroke = null;   // it lived on the annotation layer; the clear removed it
+    }
+
+    // ── Selection lasso (Point & Ask) ─────────────────────────────────────────────
+    // A single persistent polygon traced live while the user circles a region during
+    // push-to-talk. Unlike the draw primitives it does NOT auto-fade — it stays until
+    // the request starts (ClearAnnotations) or the selection is cancelled.
+    private Polygon? _selectionStroke;
+
+    /// <summary>Update the live lasso to the given local (DIU) points. Creates it on first call.</summary>
+    public void SetSelectionStroke(IList<Point> local)
+    {
+        if (local.Count == 0) { ClearSelectionStroke(); return; }
+
+        _selectionStroke ??= new Polygon
+        {
+            Fill   = new SolidColorBrush(Color.FromArgb(36, 0x33, 0x80, 0xFF)),
+            Stroke = new SolidColorBrush(CursorBlue),
+            StrokeThickness = 2,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            Effect = new DropShadowEffect { Color = CursorBlue, BlurRadius = 10, ShadowDepth = 0, Opacity = 0.6 },
+            IsHitTestVisible = false,
+        };
+
+        if (!AnnotationLayer.Children.Contains(_selectionStroke))
+            AnnotationLayer.Children.Add(_selectionStroke);
+
+        _selectionStroke.Points = new PointCollection(local);
+    }
+
+    public void ClearSelectionStroke()
+    {
+        if (_selectionStroke is null) return;
+        AnnotationLayer.Children.Remove(_selectionStroke);
+        _selectionStroke = null;
+    }
 
     public void EnsureTopmost()
     {
