@@ -1,44 +1,35 @@
 """
-tag_router.py — Central dispatcher for Phase 3 structured AI response tags.
+tag_router.py — Central dispatcher for structured AI response tags.
 
-FIXES (v2):
-- All coordinate tags now use the SAME 0-1000 normalized space as [POINT] tags.
-  The AI is prompted with screen dimensions so it can emit normalized coords.
-  tag_router converts them to real screen pixels before dispatch.
-- Partial/truncated tags are recovered: if the response was cut off before the
-  closing ], we attempt a lenient match so the action still fires.
-- max_tokens raised to 2048 in gemini_api.py to reduce truncation risk.
-- Debug logging added so you can see exactly what tags are found/missed.
+Coordinate contract (v3)
+------------------------
+Every coordinate in every tag is 0–1000 normalized *per screen*, where the
+screen is the screenshot the model was shown ("screen1" = cursor screen).
+Each ScreenCaptureResult knows its monitor's exact pixel rectangle, so
+``capture.to_screen(nx, ny)`` gives the exact physical pixel — correct on
+any DPI and on multi-monitor setups where a monitor sits left of / above the
+primary (negative virtual-desktop coordinates).
 
-Supported tags (all coordinates 0–1000 normalized unless marked PIXELS)
+Instead of x,y the model may name a control from the list Windows reported:
+``#id``. Then the rectangle comes from UI Automation, not from the model's
+estimate, which is pixel-exact.
+
+Overlay drawing uses canvas coordinates = screen pixels − virtual-desktop
+origin, because the overlay window is placed at that origin.
+
+Supported tags  (P = "x,y" or "#id";  optional ":screenN" before the "]")
 --------------
-POINTING & CLICKING
-  [POINT:x,y:label]              — animate cursor to normalized coordinates
-  [CLICK:x,y]                    — left-click
-  [RCLICK:x,y]                   — right-click
-  [DCLICK:x,y]                   — double-click
-  [DRAG:x1,y1:x2,y2]             — drag
-  [ELEMENT:label:app]            — accessibility-tree lookup (no coords)
+  [POINT:P:label]          fly the blue cursor to P
+  [CLICK:P] [RCLICK:P] [DCLICK:P]
+  [DRAG:P:P]
+  [OPEN:url-or-app] [TYPE:text] [KEY:ctrl+l] [WAIT:ms]   (all actions run in order)
+  [ELEMENT:label:app]      accessibility lookup by name
+  [BOX:x1,y1:x2,y2:label]  or  [BOX:#id:label]
+  [CIRCLE:P:radius:label]  radius in 0–1000 of the screen's shorter side
+  [ARROW:P:P:label]   [LINE:P:P:label]   [HIGHLIGHT:P:P]
+  [GRAPH:...] [GRAPHS:...] [MAPBOUNDS:...] [ROUTE:...] [CLEAR:...]
 
-BOUNDING BOXES
-  [BOX:x1,y1:x2,y2:label]
-
-GRAPHS
-  [GRAPH:expression:xmin:xmax:title]
-  [GRAPHS:expr1|expr2|...:xmin:xmax:title]
-
-MAP PATHS
-  [MAPBOUNDS:lat_min,lat_max,lon_min,lon_max:px,py,pw,ph]
-  [ROUTE:origin:destination]
-
-FREEHAND ANNOTATION
-  [CIRCLE:cx,cy:radius:label]
-  [ARROW:x1,y1:x2,y2:label]
-  [HIGHLIGHT:x1,y1:x2,y2]
-  [LINE:x1,y1:x2,y2:label]
-
-CLEAR
-  [CLEAR:all|boxes|graphs|route|annotations]
+A missing closing "]" (truncated reply) is tolerated for action tags.
 """
 
 from __future__ import annotations
@@ -46,82 +37,63 @@ from __future__ import annotations
 import ctypes
 import re
 import threading
-from typing import Optional
+import time
+from typing import List, Optional, Tuple
 
-# ── Compiled tag patterns ────────────────────────────────────────────────────
-# NOTE: labels / trailing fields use [^\]]* so a missing ] is caught by the
-#       lenient fallback below.
+_P = r"(#\d+|\d+\s*,\s*\d+)"
+_SCR = r"(?::screen(\d+))?"
+_LABEL = r"(?::([^\]\[\n]*))?"
 
-_RE_POINT      = re.compile(r"\[POINT:(\d+),(\d+):([^\]]+)\]")
-_RE_CLICK      = re.compile(r"\[CLICK:(\d+),(\d+)\]")
-_RE_RCLICK     = re.compile(r"\[RCLICK:(\d+),(\d+)\]")
-_RE_DCLICK     = re.compile(r"\[DCLICK:(\d+),(\d+)\]")
-_RE_DRAG       = re.compile(r"\[DRAG:(\d+),(\d+):(\d+),(\d+)\]")
-_RE_ELEMENT    = re.compile(r"\[ELEMENT:([^:]+):([^\]]*)\]")
-_RE_BOX        = re.compile(r"\[BOX:(\d+),(\d+):(\d+),(\d+):([^\]]*)\]")
-_RE_GRAPH      = re.compile(r"\[GRAPH:([^:]+):([^:]+):([^:]+):([^\]]*)\]")
-_RE_GRAPHS     = re.compile(r"\[GRAPHS:([^:]+):([^:]+):([^:]+):([^\]]*)\]")
-_RE_ROUTE      = re.compile(r"\[ROUTE:([^:]+):([^\]]+)\]")
-_RE_MAPBOUNDS  = re.compile(r"\[MAPBOUNDS:([\d.,\-]+):([\d,]+)\]")
-_RE_CIRCLE     = re.compile(r"\[CIRCLE:(\d+),(\d+):(\d+):([^\]]*)\]")
-_RE_ARROW      = re.compile(r"\[ARROW:(\d+),(\d+):(\d+),(\d+):([^\]]*)\]")
-_RE_HIGHLIGHT  = re.compile(r"\[HIGHLIGHT:(\d+),(\d+):(\d+),(\d+)\]")
-_RE_LINE       = re.compile(r"\[LINE:(\d+),(\d+):(\d+),(\d+):([^\]]*)\]")
-_RE_CLEAR      = re.compile(r"\[CLEAR:([^\]]+)\]")
+_RE_POINT     = re.compile(r"\[POINT:" + _P + r"(?::([^\]:\n]*))?" + _SCR + r"\]", re.I)
+_RE_ACTION    = re.compile(r"\[(CLICK|RCLICK|DCLICK|DRAG|TYPE|KEY|OPEN|WAIT):([^\]\[\n]*)\]?", re.I)
+# Action tags that change something on screen (the agent loop re-checks after these).
+RE_SCREEN_ACTION = re.compile(r"\[(CLICK|RCLICK|DCLICK|DRAG|TYPE|KEY|OPEN):", re.I)
+RE_DONE = re.compile(r"\[DONE(?::[^\]\n]*)?\]", re.I)
+_RE_ELEMENT   = re.compile(r"\[ELEMENT:([^:\]]+):([^\]]*)\]", re.I)
+_RE_BOX       = re.compile(r"\[BOX:(?:(#\d+)|(\d+\s*,\s*\d+):(\d+\s*,\s*\d+))" + _LABEL + r"\]?", re.I)
+_RE_CIRCLE    = re.compile(r"\[CIRCLE:" + _P + r":(\d+)" + _LABEL + r"\]?", re.I)
+_RE_ARROWLINE = re.compile(r"\[(ARROW|LINE):" + _P + ":" + _P + _LABEL + r"\]?", re.I)
+_RE_HIGHLIGHT = re.compile(r"\[HIGHLIGHT:" + _P + ":" + _P + _SCR + r"\]?", re.I)
+_RE_GRAPH     = re.compile(r"\[GRAPH:([^:]+):([^:]+):([^:]+):([^\]]*)\]")
+_RE_GRAPHS    = re.compile(r"\[GRAPHS:([^:]+):([^:]+):([^:]+):([^\]]*)\]")
+_RE_ROUTE     = re.compile(r"\[ROUTE:([^:]+):([^\]]+)\]")
+_RE_MAPBOUNDS = re.compile(r"\[MAPBOUNDS:([\d.,\-]+):([\d,]+)\]")
+_RE_CLEAR     = re.compile(r"\[CLEAR:([^\]]+)\]")
+_RE_LABEL_SCREEN = re.compile(r"\s*:?\s*screen(\d+)\s*$", re.I)
 
-# Lenient patterns that match even if the closing ] is missing / cut off.
-# These are tried only when the strict pattern finds nothing.
-_RE_ARROW_LENIENT     = re.compile(r"\[ARROW:(\d+),(\d+):(\d+),(\d+):([^\[\n]*)")
-_RE_CLICK_LENIENT     = re.compile(r"\[CLICK:(\d+),(\d+)")
-_RE_RCLICK_LENIENT    = re.compile(r"\[RCLICK:(\d+),(\d+)")
-_RE_DCLICK_LENIENT    = re.compile(r"\[DCLICK:(\d+),(\d+)")
-_RE_BOX_LENIENT       = re.compile(r"\[BOX:(\d+),(\d+):(\d+),(\d+):([^\[\n]*)")
-_RE_CIRCLE_LENIENT    = re.compile(r"\[CIRCLE:(\d+),(\d+):(\d+):([^\[\n]*)")
-_RE_DRAG_LENIENT      = re.compile(r"\[DRAG:(\d+),(\d+):(\d+),(\d+)")
-_RE_LINE_LENIENT      = re.compile(r"\[LINE:(\d+),(\d+):(\d+),(\d+):([^\[\n]*)")
-_RE_HIGHLIGHT_LENIENT = re.compile(r"\[HIGHLIGHT:(\d+),(\d+):(\d+),(\d+)")
+# Anything tag-shaped, for producing the spoken/history text.
+RE_ANY_TAG = re.compile(r"\[(?:[A-Z]+:[^\]\n]*\]?|DONE\])")
 
 
-def _get_screen_size() -> tuple[int, int]:
-    """Return (width, height) of the virtual screen in logical pixels."""
+def strip_tags(text: str) -> str:
+    """The reply with every [TAG:...] removed — what was actually said."""
+    return re.sub(r"[ \t]{2,}", " ", RE_ANY_TAG.sub("", text)).strip()
+
+
+def _virtual_origin() -> Tuple[int, int]:
     try:
-        w = ctypes.windll.user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
-        h = ctypes.windll.user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
-        if w > 0 and h > 0:
-            return w, h
+        return (
+            ctypes.windll.user32.GetSystemMetrics(76),  # SM_XVIRTUALSCREEN
+            ctypes.windll.user32.GetSystemMetrics(77),  # SM_YVIRTUALSCREEN
+        )
     except Exception:
-        pass
-    try:
-        w = ctypes.windll.user32.GetSystemMetrics(0)   # SM_CXSCREEN
-        h = ctypes.windll.user32.GetSystemMetrics(1)   # SM_CYSCREEN
-        if w > 0 and h > 0:
-            return w, h
-    except Exception:
-        pass
-    return 1920, 1080  # safe fallback
+        return 0, 0
 
 
-def _norm_to_px(nx: int, ny: int) -> tuple[int, int]:
-    """
-    Convert 0-1000 normalized coordinates to absolute screen pixels.
-
-    The AI uses the same 0-1000 space for ALL coordinate tags (matching
-    the [POINT] convention).  This function scales them to the actual
-    virtual-screen resolution so clicks/draws land in the right place.
-    """
-    sw, sh = _get_screen_size()
-    px = int(nx / 1000.0 * sw)
-    py = int(ny / 1000.0 * sh)
-    return px, py
+def _split_label(label: Optional[str]) -> Tuple[str, Optional[int]]:
+    """'save button:screen2' -> ('save button', 2)."""
+    label = (label or "").strip()
+    m = _RE_LABEL_SCREEN.search(label)
+    if m:
+        return label[: m.start()].strip(), int(m.group(1))
+    return label, None
 
 
 class TagRouter:
     """
-    Parses structured tags from an AI response and dispatches actions.
-
-    All overlay calls are scheduled via ``root.after(0, …)`` so they run on
-    the tkinter main thread.  Clicker and network operations (ROUTE) run on
-    background daemon threads to avoid blocking the UI.
+    Parses tags from an AI reply and dispatches overlay / mouse actions.
+    Overlay calls run on the tkinter thread via root.after; mouse and network
+    work runs on daemon threads.
     """
 
     def __init__(self, root, overlay, clicker, ui_locator, graph_renderer, map_router) -> None:
@@ -132,39 +104,77 @@ class TagRouter:
         self._graph_renderer = graph_renderer
         self._map_router = map_router
         self._pending_mapbounds: Optional[tuple] = None
+        self._screens: list = []
+        from core.actions import ActionQueue
+        self.actions = ActionQueue(
+            before_each=lambda: overlay is not None and self._schedule(overlay.pause_navigation))
+        # Called as on_point(target_px, rect_px_or_None, label) after a POINT.
+        self.on_point = None
 
-    # ── Public interface ─────────────────────────────────────────────────────
+    # ── Public ──────────────────────────────────────────────────────────────
 
-    def process(self, text: str) -> None:
-        """
-        Parse every tag in *text* and dispatch the corresponding action.
-        Safe to call from any thread.
-        """
-        # Debug: show what tags are present in the response
-        import re as _re
-        found_tags = _re.findall(r'\[[A-Z]+[^\n]*', text)
-        if found_tags:
-            print(f"[TagRouter] Tags found in response:")
-            for t in found_tags:
-                print(f"  → {t[:80]}")
-        else:
-            print("[TagRouter] No tags found in response text.")
+    def set_screens(self, screenshots: Optional[List]) -> None:
+        """Screens the model was shown this turn (used to map coordinates)."""
+        self._screens = list(screenshots or [])
 
-        self._handle_element(text)
-        self._handle_point(text)
-        self._handle_clicks(text)
-        self._handle_boxes(text)
-        self._handle_graph(text)
-        self._handle_graphs(text)
-        self._handle_mapbounds(text)
-        self._handle_route(text)
-        self._handle_circle(text)
-        self._handle_arrow(text)
-        self._handle_highlight(text)
-        self._handle_line(text)
-        self._handle_clear(text)
+    def process(self, text: str, screenshots: Optional[List] = None) -> None:
+        """Parse every tag in *text*. With screenshots=None the screens from
+        set_screens() are used, so tags can be dispatched sentence by sentence."""
+        if screenshots is not None:
+            self._screens = list(screenshots)
+        found = RE_ANY_TAG.findall(text)
+        if not found:
+            return
+        print(f"[TagRouter] {len(found)} tag(s): " + " ".join(t[:60] for t in found))
 
-    # ── Private helpers ──────────────────────────────────────────────────────
+        for handler in (
+            self._handle_element, self._handle_point, self._handle_actions,
+            self._handle_boxes, self._handle_graph, self._handle_graphs,
+            self._handle_mapbounds, self._handle_route, self._handle_circle,
+            self._handle_arrow_line, self._handle_highlight, self._handle_clear,
+        ):
+            try:
+                handler(text)
+            except Exception as err:  # one bad tag must not kill the others
+                print(f"[TagRouter] {handler.__name__} failed: {err}")
+
+    # ── Coordinate resolution ───────────────────────────────────────────────
+
+    def _screen(self, number: Optional[int]):
+        from core.screen_capture import pick_capture
+        return pick_capture(self._screens, number)
+
+    def _element(self, token: str, screen):
+        """'#12' -> element dict on that screen (or any screen)."""
+        try:
+            wanted = int(token.lstrip("#"))
+        except ValueError:
+            return None
+        pools = [screen] + [s for s in self._screens if s is not screen]
+        for cap in pools:
+            if cap is None:
+                continue
+            for el in cap.elements:
+                if el["id"] == wanted:
+                    return el
+        print(f"[TagRouter] unknown control {token}")
+        return None
+
+    def _resolve(self, token: str, screen) -> Optional[Tuple[int, int]]:
+        """'x,y' (0–1000) or '#id' -> absolute screen pixel."""
+        token = token.strip()
+        if token.startswith("#"):
+            el = self._element(token, screen)
+            return el["center"] if el else None
+        if screen is None:
+            return None
+        nx, ny = (int(v) for v in token.split(","))
+        return screen.to_screen(nx, ny)
+
+    @staticmethod
+    def _canvas(x: int, y: int) -> Tuple[int, int]:
+        vx, vy = _virtual_origin()
+        return x - vx, y - vy
 
     def _schedule(self, fn) -> None:
         self._root.after(0, fn)
@@ -172,126 +182,171 @@ class TagRouter:
     # ── Handlers ────────────────────────────────────────────────────────────
 
     def _handle_element(self, text: str) -> None:
-        """[ELEMENT:label:app]"""
+        """[ELEMENT:label:app] — accessibility lookup by name."""
+        if self._ui_locator is None:
+            return
         for match in _RE_ELEMENT.finditer(text):
             label = match.group(1).strip()
-            app   = match.group(2).strip() or None
+            app = match.group(2).strip() or None
 
             def _dispatch(lbl=label, ap=app):
                 result = self._ui_locator.find_element_by_label(lbl, ap)
-                if result:
-                    self._schedule(
-                        lambda r=result, l=lbl: (
-                            self._overlay.animate_point_to(r.center_x, r.center_y, l),
-                            self._overlay.draw_bounding_box(r.left, r.top, r.right, r.bottom, l),
-                        )
-                    )
+                if not result:
+                    return
+                l, t = self._canvas(result.left, result.top)
+                r, b = self._canvas(result.right, result.bottom)
+                self._schedule(lambda: (
+                    self._overlay.animate_point_to(result.center_x, result.center_y, lbl),
+                    self._overlay.draw_bounding_box(l, t, r, b, lbl),
+                ))
 
             threading.Thread(target=_dispatch, daemon=True).start()
 
     def _handle_point(self, text: str) -> None:
-        """[POINT:x,y:label] — normalized 0-1000 coords."""
-        for match in _RE_POINT.finditer(text):
-            nx, ny = int(match.group(1)), int(match.group(2))
-            label  = match.group(3).strip()
-            px, py = _norm_to_px(nx, ny)
-            print(f"[TagRouter] POINT {nx},{ny} → screen {px},{py} label='{label}'")
-            self._schedule(lambda cx=px, cy=py, lbl=label: self._overlay.animate_point_to(cx, cy, lbl))
+        """[POINT:x,y|#id:label:screenN] — only the first POINT is used."""
+        match = _RE_POINT.search(text)
+        if not match:
+            return
+        token, label, scr = match.group(1), match.group(2), match.group(3)
+        label, label_scr = _split_label(label)
+        screen = self._screen(int(scr) if scr else label_scr)
+        target = self._resolve(token, screen)
+        if target is None:
+            return
+        el = self._element(token, screen) if token.startswith("#") else None
+        label = label or (el["name"] if el else "") or "here"
+        print(f"[TagRouter] POINT {token} -> screen px {target} '{label}'")
+        self._schedule(lambda: self._overlay.animate_point_to(target[0], target[1], label))
+        if el:  # outline the real control so the user sees exactly what is meant
+            l, t = self._canvas(*el["rect"][:2])
+            r, b = self._canvas(*el["rect"][2:])
+            self._schedule(lambda: self._overlay.draw_bounding_box(l, t, r, b, ""))
+        if self.on_point:
+            rect = tuple(el["rect"]) if el else None
+            try:
+                self.on_point(target, rect, label)
+            except Exception as err:
+                print(f"[TagRouter] on_point failed: {err}")
 
-    def _handle_clicks(self, text: str) -> None:
-        """[CLICK], [RCLICK], [DCLICK], [DRAG]"""
-        
-        def _before_click():
-            """Pause overlay navigation so it doesn't fight pyautogui.moveTo."""
-            if self._overlay is not None:
-                self._overlay.pause_navigation()
+    def _handle_actions(self, text: str) -> None:
+        """Clicks, drags, typing, keys, opening sites/apps and waits, queued in
+        the exact order they appear so multi-step tasks happen step by step."""
+        from core import actions
 
-        # CLICK
-        matches = list(_RE_CLICK.finditer(text))
-        if not matches:
-            matches = list(_RE_CLICK_LENIENT.finditer(text))
-        for m in matches:
-            nx, ny = int(m.group(1)), int(m.group(2))
-            px, py = _norm_to_px(nx, ny)
-            print(f"[TagRouter] CLICK {nx},{ny} → screen {px},{py}")
-            def _do_click(cx=px, cy=py):
-                self._schedule(_before_click)
-                import time; time.sleep(0.05)
-                self._clicker.click(cx, cy)
-            threading.Thread(target=_do_click, daemon=True).start()
-
-        # RCLICK
-        matches = list(_RE_RCLICK.finditer(text))
-        if not matches:
-            matches = list(_RE_RCLICK_LENIENT.finditer(text))
-        for m in matches:
-            nx, ny = int(m.group(1)), int(m.group(2))
-            px, py = _norm_to_px(nx, ny)
-            print(f"[TagRouter] RCLICK {nx},{ny} → screen {px},{py}")
-            def _do_rclick(cx=px, cy=py):
-                self._schedule(_before_click)
-                import time; time.sleep(0.05)
-                self._clicker.right_click(cx, cy)
-            threading.Thread(target=_do_rclick, daemon=True).start()
-
-        # DCLICK
-        matches = list(_RE_DCLICK.finditer(text))
-        if not matches:
-            matches = list(_RE_DCLICK_LENIENT.finditer(text))
-        for m in matches:
-            nx, ny = int(m.group(1)), int(m.group(2))
-            px, py = _norm_to_px(nx, ny)
-            print(f"[TagRouter] DCLICK {nx},{ny} → screen {px},{py}")
-            def _do_dclick(cx=px, cy=py):
-                self._schedule(_before_click)
-                import time; time.sleep(0.05)
-                self._clicker.double_click(cx, cy)
-            threading.Thread(target=_do_dclick, daemon=True).start()
-
-        # DRAG
-        matches = list(_RE_DRAG.finditer(text))
-        if not matches:
-            matches = list(_RE_DRAG_LENIENT.finditer(text))
-        for m in matches:
-            nx1, ny1 = int(m.group(1)), int(m.group(2))
-            nx2, ny2 = int(m.group(3)), int(m.group(4))
-            px1, py1 = _norm_to_px(nx1, ny1)
-            px2, py2 = _norm_to_px(nx2, ny2)
-            print(f"[TagRouter] DRAG {nx1},{ny1}→{nx2},{ny2} → screen {px1},{py1}→{px2},{py2}")
-            def _do_drag(ax=px1, ay=py1, bx=px2, by=py2):
-                self._schedule(_before_click)
-                import time; time.sleep(0.05)
-                self._clicker.drag(ax, ay, bx, by)
-            threading.Thread(target=_do_drag, daemon=True).start()
+        for m in _RE_ACTION.finditer(text):
+            kind, arg = m.group(1).upper(), m.group(2).strip()
+            if kind in ("CLICK", "RCLICK", "DCLICK"):
+                pm = re.fullmatch(_P + _SCR, arg)
+                if not pm or self._clicker is None:
+                    continue
+                screen = self._screen(int(pm.group(2)) if pm.group(2) else None)
+                target = self._resolve(pm.group(1), screen)
+                if target is None:
+                    continue
+                print(f"[TagRouter] {kind} {pm.group(1)} -> screen px {target}")
+                fn = {"CLICK": self._clicker.click, "RCLICK": self._clicker.right_click,
+                      "DCLICK": self._clicker.double_click}[kind]
+                self.actions.put(kind, lambda f=fn, p=target: f(*p), settle=0.35)
+            elif kind == "DRAG":
+                pm = re.fullmatch(_P + ":" + _P + _SCR, arg)
+                if not pm or self._clicker is None:
+                    continue
+                screen = self._screen(int(pm.group(3)) if pm.group(3) else None)
+                a, b = self._resolve(pm.group(1), screen), self._resolve(pm.group(2), screen)
+                if a is None or b is None:
+                    continue
+                print(f"[TagRouter] DRAG {a} -> {b}")
+                self.actions.put("DRAG", lambda a=a, b=b: self._clicker.drag(a[0], a[1], b[0], b[1]),
+                                 settle=0.35)
+            elif kind == "TYPE" and arg:
+                self.actions.put("TYPE", lambda t=m.group(2): actions.type_text(t), settle=0.2)
+            elif kind == "KEY" and arg:
+                self.actions.put("KEY", lambda k=arg: actions.press_keys(k), settle=0.4)
+            elif kind == "OPEN" and arg and arg.lower() != "none":
+                # give the browser / app time to come up before the next step
+                self.actions.put("OPEN", lambda t=arg: actions.open_target(t), settle=2.5)
+            elif kind == "WAIT":
+                try:
+                    ms = min(max(int(re.sub(r"\D", "", arg) or 1000), 0), 10000)
+                except ValueError:
+                    ms = 1000
+                self.actions.put("WAIT", lambda: None, settle=ms / 1000)
 
     def _handle_boxes(self, text: str) -> None:
-        """[BOX:x1,y1:x2,y2:label]"""
-        matches = list(_RE_BOX.finditer(text))
-        if not matches:
-            matches = list(_RE_BOX_LENIENT.finditer(text))
-        for m in matches:
-            nx1, ny1 = int(m.group(1)), int(m.group(2))
-            nx2, ny2 = int(m.group(3)), int(m.group(4))
-            label    = m.group(5).strip()
-            px1, py1 = _norm_to_px(nx1, ny1)
-            px2, py2 = _norm_to_px(nx2, ny2)
-            print(f"[TagRouter] BOX {nx1},{ny1}:{nx2},{ny2} → screen {px1},{py1}:{px2},{py2} label='{label}'")
-            self._schedule(
-                lambda ax=px1, ay=py1, bx=px2, by=py2, lbl=label:
-                    self._overlay.draw_bounding_box(ax, ay, bx, by, lbl)
-            )
+        """[BOX:x1,y1:x2,y2:label] or [BOX:#id:label]"""
+        for m in _RE_BOX.finditer(text):
+            label, scr = _split_label(m.group(4))
+            screen = self._screen(scr)
+            if m.group(1):
+                el = self._element(m.group(1), screen)
+                if not el:
+                    continue
+                rect = el["rect"]
+                label = label or el["name"]
+            else:
+                a = self._resolve(m.group(2), screen)
+                b = self._resolve(m.group(3), screen)
+                if a is None or b is None:
+                    continue
+                rect = (*a, *b)
+            l, t = self._canvas(rect[0], rect[1])
+            r, b2 = self._canvas(rect[2], rect[3])
+            print(f"[TagRouter] BOX -> canvas {l},{t}:{r},{b2} '{label}'")
+            self._schedule(lambda l=l, t=t, r=r, b=b2, lbl=label:
+                           self._overlay.draw_bounding_box(l, t, r, b, lbl))
+
+    def _handle_circle(self, text: str) -> None:
+        """[CIRCLE:P:radius:label]"""
+        for m in _RE_CIRCLE.finditer(text):
+            label, scr = _split_label(m.group(3))
+            screen = self._screen(scr)
+            center = self._resolve(m.group(1), screen)
+            if center is None or screen is None:
+                continue
+            radius = int(int(m.group(2)) / 1000.0 * min(screen.display_width, screen.display_height))
+            cx, cy = self._canvas(*center)
+            self._schedule(lambda x=cx, y=cy, r=radius, lbl=label:
+                           self._overlay.draw_circle(x, y, r, label=lbl))
+
+    def _handle_arrow_line(self, text: str) -> None:
+        """[ARROW:P:P:label] and [LINE:P:P:label]"""
+        for m in _RE_ARROWLINE.finditer(text):
+            kind = m.group(1).upper()
+            label, scr = _split_label(m.group(4))
+            screen = self._screen(scr)
+            a = self._resolve(m.group(2), screen)
+            b = self._resolve(m.group(3), screen)
+            if a is None or b is None:
+                continue
+            (x1, y1), (x2, y2) = self._canvas(*a), self._canvas(*b)
+            draw = self._overlay.draw_arrow if kind == "ARROW" else self._overlay.draw_line
+            self._schedule(lambda d=draw, x1=x1, y1=y1, x2=x2, y2=y2, lbl=label:
+                           d(x1, y1, x2, y2, label=lbl))
+
+    def _handle_highlight(self, text: str) -> None:
+        """[HIGHLIGHT:P:P]"""
+        for m in _RE_HIGHLIGHT.finditer(text):
+            scr = m.group(3)
+            screen = self._screen(int(scr) if scr else None)
+            a = self._resolve(m.group(1), screen)
+            b = self._resolve(m.group(2), screen)
+            if a is None or b is None:
+                continue
+            (x1, y1), (x2, y2) = self._canvas(*a), self._canvas(*b)
+            self._schedule(lambda x1=x1, y1=y1, x2=x2, y2=y2:
+                           self._overlay.draw_highlight(x1, y1, x2, y2))
 
     def _handle_graph(self, text: str) -> None:
         """[GRAPH:expression:xmin:xmax:title]"""
+        if self._graph_renderer is None:
+            return
         for match in _RE_GRAPH.finditer(text):
-            expr  = match.group(1).strip()
+            expr = match.group(1).strip()
             try:
-                x_min = float(match.group(2).strip())
-                x_max = float(match.group(3).strip())
+                x_min, x_max = float(match.group(2)), float(match.group(3))
             except ValueError:
                 x_min, x_max = -10.0, 10.0
             title = match.group(4).strip()
-            print(f"[TagRouter] GRAPH expr='{expr}' [{x_min},{x_max}] title='{title}'")
 
             def _render(e=expr, mn=x_min, mx=x_max, t=title):
                 try:
@@ -304,15 +359,15 @@ class TagRouter:
 
     def _handle_graphs(self, text: str) -> None:
         """[GRAPHS:expr1|expr2|...:xmin:xmax:title]"""
+        if self._graph_renderer is None:
+            return
         for match in _RE_GRAPHS.finditer(text):
             exprs = [e.strip() for e in match.group(1).split("|") if e.strip()]
             try:
-                x_min = float(match.group(2).strip())
-                x_max = float(match.group(3).strip())
+                x_min, x_max = float(match.group(2)), float(match.group(3))
             except ValueError:
                 x_min, x_max = -10.0, 10.0
             title = match.group(4).strip()
-            print(f"[TagRouter] GRAPHS exprs={exprs} [{x_min},{x_max}] title='{title}'")
 
             def _render(es=exprs, mn=x_min, mx=x_max, t=title):
                 try:
@@ -324,123 +379,53 @@ class TagRouter:
             threading.Thread(target=_render, daemon=True).start()
 
     def _handle_mapbounds(self, text: str) -> None:
-        """[MAPBOUNDS:...] — store GPS/screen region for next ROUTE tag."""
+        """
+        [MAPBOUNDS:lat_min,lat_max,lon_min,lon_max:x,y,w,h] — the map's region
+        is in the same 0–1000 space; stored as overlay-canvas pixels.
+        """
         for match in _RE_MAPBOUNDS.finditer(text):
             try:
                 bounds = list(map(float, match.group(1).split(",")))
-                region = list(map(int, match.group(2).split(",")))
-                if len(bounds) == 4 and len(region) == 4:
-                    self._pending_mapbounds = (bounds, region)
-                    print(f"[TagRouter] MAPBOUNDS stored: bounds={bounds} region={region}")
+                nx, ny, nw, nh = map(int, match.group(2).split(","))
             except ValueError:
-                pass
+                continue
+            screen = self._screen(None)
+            if len(bounds) != 4 or screen is None:
+                continue
+            x1, y1 = self._canvas(*screen.to_screen(nx, ny))
+            x2, y2 = self._canvas(*screen.to_screen(nx + nw, ny + nh))
+            self._pending_mapbounds = (bounds, [x1, y1, x2 - x1, y2 - y1])
+            print(f"[TagRouter] MAPBOUNDS stored: {self._pending_mapbounds}")
 
     def _handle_route(self, text: str) -> None:
         """[ROUTE:origin:destination]"""
+        if self._map_router is None:
+            return
         for match in _RE_ROUTE.finditer(text):
-            origin      = match.group(1).strip()
-            destination = match.group(2).strip()
-            mapbounds   = self._pending_mapbounds
-            self._pending_mapbounds = None
-            print(f"[TagRouter] ROUTE '{origin}' → '{destination}'")
+            origin, destination = match.group(1).strip(), match.group(2).strip()
+            mapbounds, self._pending_mapbounds = self._pending_mapbounds, None
 
             def _fetch_and_draw(orig=origin, dest=destination, mb=mapbounds):
                 try:
                     waypoints_gps = self._map_router.get_route(orig, dest)
-                    if mb:
-                        from core.map_projector import MapProjector
-                        bounds, region = mb
-                        projector = MapProjector(
-                            bounds[0], bounds[1], bounds[2], bounds[3],
-                            region[0], region[1], region[2], region[3],
-                        )
-                        waypoints_screen = [projector.project(lat, lon) for lat, lon in waypoints_gps]
-                        self._schedule(lambda wp=waypoints_screen: self._overlay.draw_route(wp))
-                    else:
-                        print("[TagRouter] ROUTE tag found but no MAPBOUNDS — cannot project to screen.")
+                    if not mb:
+                        print("[TagRouter] ROUTE without MAPBOUNDS — cannot project to screen.")
+                        return
+                    from core.map_projector import MapProjector
+                    bounds, region = mb
+                    projector = MapProjector(*bounds, *region)
+                    pts = [projector.project(lat, lon) for lat, lon in waypoints_gps]
+                    self._schedule(lambda wp=pts: self._overlay.draw_route(wp))
                 except Exception as err:
                     print(f"[TagRouter] ROUTE failed: {err}")
 
             threading.Thread(target=_fetch_and_draw, daemon=True).start()
 
-    def _handle_circle(self, text: str) -> None:
-        """[CIRCLE:cx,cy:radius:label]"""
-        matches = list(_RE_CIRCLE.finditer(text))
-        if not matches:
-            matches = list(_RE_CIRCLE_LENIENT.finditer(text))
-        for m in matches:
-            ncx, ncy = int(m.group(1)), int(m.group(2))
-            # radius is also in normalized space (0-1000 of the shorter screen dimension)
-            sw, sh   = _get_screen_size()
-            radius   = int(int(m.group(3)) / 1000.0 * min(sw, sh))
-            label    = m.group(4).strip()
-            px, py   = _norm_to_px(ncx, ncy)
-            print(f"[TagRouter] CIRCLE center={ncx},{ncy} → screen {px},{py} r={radius} label='{label}'")
-            self._schedule(
-                lambda x=px, y=py, r=radius, lbl=label:
-                    self._overlay.draw_circle(x, y, r, label=lbl)
-            )
-
-    def _handle_arrow(self, text: str) -> None:
-        """[ARROW:x1,y1:x2,y2:label]"""
-        matches = list(_RE_ARROW.finditer(text))
-        if not matches:
-            # Lenient: accept truncated tag (missing closing ])
-            matches = list(_RE_ARROW_LENIENT.finditer(text))
-            if matches:
-                print(f"[TagRouter] ARROW: strict match failed, lenient match succeeded ({len(matches)} tag(s))")
-
-        for m in matches:
-            nx1, ny1 = int(m.group(1)), int(m.group(2))
-            nx2, ny2 = int(m.group(3)), int(m.group(4))
-            label    = m.group(5).strip() if m.lastindex and m.lastindex >= 5 else ""
-            px1, py1 = _norm_to_px(nx1, ny1)
-            px2, py2 = _norm_to_px(nx2, ny2)
-            print(f"[TagRouter] ARROW {nx1},{ny1}→{nx2},{ny2} → screen {px1},{py1}→{px2},{py2} label='{label}'")
-            self._schedule(
-                lambda ax=px1, ay=py1, bx=px2, by=py2, lbl=label:
-                    self._overlay.draw_arrow(ax, ay, bx, by, label=lbl)
-            )
-
-    def _handle_highlight(self, text: str) -> None:
-        """[HIGHLIGHT:x1,y1:x2,y2]"""
-        matches = list(_RE_HIGHLIGHT.finditer(text))
-        if not matches:
-            matches = list(_RE_HIGHLIGHT_LENIENT.finditer(text))
-        for m in matches:
-            nx1, ny1 = int(m.group(1)), int(m.group(2))
-            nx2, ny2 = int(m.group(3)), int(m.group(4))
-            px1, py1 = _norm_to_px(nx1, ny1)
-            px2, py2 = _norm_to_px(nx2, ny2)
-            print(f"[TagRouter] HIGHLIGHT {nx1},{ny1}:{nx2},{ny2} → screen {px1},{py1}:{px2},{py2}")
-            self._schedule(
-                lambda ax=px1, ay=py1, bx=px2, by=py2:
-                    self._overlay.draw_highlight(ax, ay, bx, by)
-            )
-
-    def _handle_line(self, text: str) -> None:
-        """[LINE:x1,y1:x2,y2:label]"""
-        matches = list(_RE_LINE.finditer(text))
-        if not matches:
-            matches = list(_RE_LINE_LENIENT.finditer(text))
-        for m in matches:
-            nx1, ny1 = int(m.group(1)), int(m.group(2))
-            nx2, ny2 = int(m.group(3)), int(m.group(4))
-            label    = m.group(5).strip() if m.lastindex and m.lastindex >= 5 else ""
-            px1, py1 = _norm_to_px(nx1, ny1)
-            px2, py2 = _norm_to_px(nx2, ny2)
-            print(f"[TagRouter] LINE {nx1},{ny1}→{nx2},{ny2} → screen {px1},{py1}→{px2},{py2} label='{label}'")
-            self._schedule(
-                lambda ax=px1, ay=py1, bx=px2, by=py2, lbl=label:
-                    self._overlay.draw_line(ax, ay, bx, by, label=lbl)
-            )
-
     def _handle_clear(self, text: str) -> None:
-        """[CLEAR:scope]"""
+        """[CLEAR:all|boxes|graphs|route|annotations]"""
         for match in _RE_CLEAR.finditer(text):
-            scope   = match.group(1).strip().lower()
+            scope = match.group(1).strip().lower()
             overlay = self._overlay
-            print(f"[TagRouter] CLEAR scope='{scope}'")
 
             def _clear(s=scope):
                 if s in ("all", "boxes"):

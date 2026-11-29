@@ -25,3 +25,9 @@ models/
 *.njsproj
 *.sln
 *.swp
+
+# Presentation outputs (kept local)
+docs/*.pdf
+docs/*.pptx
+docs/rvce_assets/
+docs/build_nlp_*

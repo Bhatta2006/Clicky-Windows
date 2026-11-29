@@ -1,1074 +1,602 @@
 """
-overlay_window.py — Full-screen transparent click-through cursor overlay.
+overlay_window.py — Full-screen transparent click-through overlay ("Clicky Ink").
 
-Mirrors OverlayWindow.swift + BlueCursorView:
-  - A frameless, always-on-top, transparent tkinter Toplevel covers the screen.
-  - WS_EX_LAYERED + WS_EX_TRANSPARENT (via ctypes) makes it click-through.
-  - The blue triangle cursor follows the mouse position (polled at ~60 fps).
-  - When push-to-talk is active, the triangle switches to a pulsing waveform.
-  - When waiting for Claude, it shows a spinning arc.
-  - When the AI speaks the response text streams into a speech bubble.
-  - When Claude sends a [POINT:x,y] tag, the cursor flies along a bezier arc
-    to the target and shows a speech bubble, then returns to the mouse.
+What's on it
+------------
+* The companion cursor: a vermilion pointer that trails the real mouse like a
+  little buddy (spring-follow, never moves the real mouse). To point, it flies
+  on its own along an arc with a short comet trail, holds, then flies back.
+* A paper caption card next to the companion showing the sentence being spoken.
+* Hand-drawn marks (rings, boxes, arrows, lines, highlighter) that write
+  themselves in with a pen reveal and erase themselves backwards when the turn
+  is over. See ui/ink.py.
+* Graph images and map routes (Phase 3 features).
 
-Voice states (match CompanionVoiceState in the Mac code):
-    "idle"       — triangle follows mouse
-    "listening"  — waveform bars pulse (audio power-driven)
-    "processing" — spinning arc
-    "responding" — triangle + response text bubble
+All methods must run on the tkinter thread (use root.after from elsewhere).
+Canvas coordinates = screen pixels − virtual-desktop origin.
+
+Voice states: "idle" | "listening" | "processing" | "responding"
 """
 
+from __future__ import annotations
+
 import ctypes
-from ctypes import wintypes
 import math
-import threading
+import random
 import time
 import tkinter as tk
+from ctypes import wintypes
 
-from config import (
-    CURSOR_BLUE,
-    OVERLAY_BG_COLOR,
-    BUBBLE_BG_COLOR,
-    TEXT_PRIMARY_COLOR,
-)
+from config import OVERLAY_BG_COLOR
+from ui import ink
 
-# Windows GWL constants for SetWindowLong
 _GWL_EXSTYLE = -20
 _WS_EX_LAYERED = 0x00080000
 _WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_NOACTIVATE = 0x08000000
 
-# Pointer phrases — same list as Mac's navigationPointerPhrases
-_POINTER_PHRASES = [
-    "right here!",
-    "this one!",
-    "over here!",
-    "found it!",
-    "here it is!",
-    "click this!",
-]
+_POINTER_PHRASES = ["right here!", "this one!", "over here!", "found it!", "here it is!"]
+
+_FOLLOW_OFFSET = (16, 18)   # companion sits just below-right of the mouse
+_HOLD_SECONDS = 4.0         # how long the companion stays on a pointed target
+from config import INK_LIFETIME_MS  # every drawn mark vanishes this long after it appears
+_INK_LINGER_MS = INK_LIFETIME_MS
+
+
+def _earcon(name: str):
+    try:
+        from core import earcons
+        earcons.play(name)
+    except Exception:
+        pass
 
 
 class OverlayWindow:
-    """
-    Full-screen transparent click-through companion overlay.
-    All public methods that touch tkinter must be called from the main thread
-    or via root.after().
-    """
-
     def __init__(self, root: tk.Tk):
         self._root = root
         self._voice_state = "idle"
-        self._response_text = ""
+        self._caption = ""
         self._audio_power_level = 0.0
 
-        # Bezier flight animation state
-        self._navigation_mode = "following"  # "following" | "navigating" | "pointing"
-        self._cursor_x = 200
-        self._cursor_y = 200
-        self._navigation_bubble_text = ""
-        self._nav_animation_stop_event = threading.Event()
-        
-        self._DRAW_OFFSET_X = 20
-        self._DRAW_OFFSET_Y = 20
+        # Companion cursor state
+        self._mode = "following"      # following | flying | pointing
+        self._cursor_x = 200.0
+        self._cursor_y = 200.0
+        self._trail: list = []
+        self._point_label = ""
+        self._flight_job = None
+        self._flight_token = 0
 
-        # Spinner animation angle
         self._spinner_angle = 0
+        self._frame_job = None
+        self._linger_job = None
+
+        self._strokes: list[ink.InkStroke] = []
+        self._graph_photos: list = []
+        self._toast_job = None
 
         self._window: tk.Toplevel | None = None
         self._canvas: tk.Canvas | None = None
-
-        self._cursor_tracker_timer_id = None
-        self._spinner_timer_id = None
-
-        # Phase 3 — persistent drawing state
-        # PhotoImage references must be kept alive to prevent garbage collection
-        self._graph_photos: list = []
-        # Pending bounding-box auto-clear timer id
-        self._bbox_clear_timer_id = None
-
+        self._origin = (0, 0)
         self._build_window()
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Window construction
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── Window ────────────────────────────────────────────────────────────────
 
     def _build_window(self):
-        """Create the full-screen transparent overlay window spanning all monitors."""
         self._window = tk.Toplevel(self._root)
         self._window.title("Clicky Overlay")
-
-        SM_XVIRTUALSCREEN = 76
-        SM_YVIRTUALSCREEN = 77
-        SM_CXVIRTUALSCREEN = 78
-        SM_CYVIRTUALSCREEN = 79
-
         try:
-            vx = ctypes.windll.user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
-            vy = ctypes.windll.user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
-            vw = ctypes.windll.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
-            vh = ctypes.windll.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+            gm = ctypes.windll.user32.GetSystemMetrics
+            vx, vy, vw, vh = gm(76), gm(77), gm(78), gm(79)
         except Exception:
-            vw = 0
-            vh = 0
+            vx = vy = vw = vh = 0
+        if not vw or not vh:
+            vx, vy = 0, 0
+            vw, vh = self._window.winfo_screenwidth(), self._window.winfo_screenheight()
+        self._origin = (vx, vy)
+        self._size = (vw, vh)
 
-        # Fallback to primary screen if virtual screen metrics fail
-        if vw == 0 or vh == 0:
-            vx = 0
-            vy = 0
-            vw = self._window.winfo_screenwidth()
-            vh = self._window.winfo_screenheight()
-
-        # Remove window chrome and position at screen origin
         self._window.overrideredirect(True)
         self._window.geometry(f"{vw}x{vh}+{vx}+{vy}")
-
-        # Always-on-top (matches NSPanel .screenSaver window level)
         self._window.attributes("-topmost", True)
-
-        # The transparent-colour trick: all pixels of OVERLAY_BG_COLOR become
-        # see-through. We draw the blue cursor on top; the rest is transparent.
         self._window.attributes("-transparentcolor", OVERLAY_BG_COLOR)
         self._window.configure(bg=OVERLAY_BG_COLOR)
-
-        # Apply WS_EX_TRANSPARENT so mouse events fall through to windows below
         self._apply_click_through()
 
-        # Canvas fills the entire window; background matches the transparent colour
-        self._canvas = tk.Canvas(
-            self._window,
-            width=vw,
-            height=vh,
-            bg=OVERLAY_BG_COLOR,
-            highlightthickness=0,
-        )
+        self._canvas = tk.Canvas(self._window, width=vw, height=vh, bg=OVERLAY_BG_COLOR,
+                                 highlightthickness=0)
         self._canvas.pack()
-
-        # Start hidden — show() makes it visible
         self._window.withdraw()
 
     def _apply_click_through(self):
-        """
-        Make the window pass mouse events through to whatever is beneath it.
-        Uses the Windows extended window style WS_EX_TRANSPARENT, applied via
-        ctypes — equivalent to NSPanel.ignoresMouseEvents = true on macOS.
-        """
         try:
             self._window.update_idletasks()
             hwnd = int(self._window.wm_frame(), 16)
-            current_style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            new_style = current_style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT
-            ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, new_style)
+            style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            style |= _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE
+            ctypes.windll.user32.SetWindowLongW(hwnd, _GWL_EXSTYLE, style)
         except Exception as error:
             print(f"[Overlay] Could not apply click-through style: {error}")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Public API
-    # ──────────────────────────────────────────────────────────────────────────
+    def _visible(self) -> bool:
+        try:
+            return bool(self._window and self._window.winfo_viewable())
+        except Exception:
+            return False
+
+    # ── Public: visibility & state ────────────────────────────────────────────
 
     def show(self):
-        """Make the overlay visible and start the cursor-tracking loop."""
-        self._window.deiconify()
-        # Ensure click-through is restored immediately and again shortly after the window remaps.
-        self._apply_click_through()
-        self._root.after(50, self._apply_click_through)
-        self._start_cursor_tracking()
+        self._cancel_linger()
+        if not self._visible():
+            mx, my = self._mouse()
+            self._cursor_x, self._cursor_y = mx + _FOLLOW_OFFSET[0], my + _FOLLOW_OFFSET[1]
+            self._window.deiconify()
+            self._apply_click_through()
+            self._root.after(50, self._apply_click_through)
+        self._start_frames()
 
     def hide(self):
-        """Hide the overlay and stop tracking."""
-        self._stop_cursor_tracking()
+        self._stop_frames()
+        self._clear_all_now()
         if self._window:
             self._window.withdraw()
 
     def set_voice_state(self, state: str, response_text: str = ""):
-        """
-        Update the visual voice state.
-
-        Parameters
-        ----------
-        state:         "idle" | "listening" | "processing" | "responding"
-        response_text: Text to display in the response bubble when responding.
-        """
         self._voice_state = state
-        self._response_text = response_text
+        if state != "responding":
+            self._caption = ""
+        elif response_text and not self._caption:
+            self._caption = response_text
 
-        if state == "processing":
-            self._start_spinner_animation()
-        else:
-            self._stop_spinner_animation()
-
-        self._redraw()
+    def set_caption(self, text: str):
+        """The sentence currently being spoken (shown on the paper card)."""
+        self._caption = (text or "").strip()
 
     def set_audio_power_level(self, level: float):
-        """Update the audio power level for the waveform visualiser (0.0–1.0)."""
         self._audio_power_level = level
-        if self._voice_state == "listening":
+
+    def finish_turn(self, linger_ms: int = _INK_LINGER_MS):
+        """Clicky stopped talking: let the marks linger, erase them, then hide."""
+        self._caption = ""
+        self._cancel_linger()
+
+        def fade():
+            for s in list(self._strokes):
+                s.erase()
+            self._strokes.clear()
+            self._canvas.delete("ink_label")
+            self._root.after(500, self._hide_if_quiet)
+
+        has_content = bool(self._strokes or self._canvas.find_withtag("toast"))
+        self._linger_job = self._root.after(linger_ms if has_content else min(linger_ms, 1200), fade)
+
+    def _hide_if_quiet(self):
+        self._linger_job = None
+        if self._voice_state == "idle" and self._mode == "following" and not self._graph_photos:
+            self.hide()
+
+    def _cancel_linger(self):
+        if self._linger_job is not None:
+            self._root.after_cancel(self._linger_job)
+            self._linger_job = None
+
+    # ── Frame loop (cursor, caption, spinner) ─────────────────────────────────
+
+    def _start_frames(self):
+        if self._frame_job is None:
+            self._frame()
+
+    def _stop_frames(self):
+        if self._frame_job is not None:
+            self._root.after_cancel(self._frame_job)
+            self._frame_job = None
+
+    @staticmethod
+    def _mouse():
+        p = wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
+        return p.x, p.y
+
+    def _frame(self):
+        self._frame_job = self._root.after(20, self._frame)
+        if not self._visible():
+            return
+        if self._mode == "following":
+            mx, my = self._mouse()
+            tx = mx - self._origin[0] + _FOLLOW_OFFSET[0]
+            ty = my - self._origin[1] + _FOLLOW_OFFSET[1]
+            # critically-damped-ish follow: smooth, never laggy
+            self._cursor_x += (tx - self._cursor_x) * 0.35
+            self._cursor_y += (ty - self._cursor_y) * 0.35
+        self._spinner_angle = (self._spinner_angle + 9) % 360
+        animating = self._voice_state in ("listening", "processing") or self._mode == "flying"
+        sig = (round(self._cursor_x), round(self._cursor_y), self._voice_state, self._mode,
+               self._caption, self._point_label)
+        if animating or sig != getattr(self, "_last_sig", None):
+            self._last_sig = sig
             self._redraw()
-
-    def animate_point_to(
-        self, target_screen_x: int, target_screen_y: int, label: str = ""
-    ):
-        """
-        Fly the cursor along a parabolic bezier arc to target_screen_x/y.
-        Mirrors startNavigatingToElement() → animateBezierFlightArc() in OverlayWindow.swift.
-
-        Coordinates are in Windows virtual screen space (pixels, top-left origin).
-        The overlay covers only the primary monitor by default, so we convert
-        screen coords to canvas-local coords.
-        """
-        # Convert absolute screen coordinates to canvas-local coordinates.
-        canvas_target_x = target_screen_x - self._window.winfo_x()
-        canvas_target_y = target_screen_y - self._window.winfo_y()
-
-        # Clamp to overlay bounds with 20 px padding
-        canvas_width = self._canvas.winfo_width()
-        canvas_height = self._canvas.winfo_height()
-        if canvas_width <= 1:
-            try:
-                canvas_width = ctypes.windll.user32.GetSystemMetrics(78) # SM_CXVIRTUALSCREEN
-                canvas_height = ctypes.windll.user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
-            except Exception:
-                pass
-            if canvas_width <= 1:
-                canvas_width = self._window.winfo_screenwidth()
-                canvas_height = self._window.winfo_screenheight()
-
-        clamped_target_x = max(20, min(canvas_target_x, canvas_width - 20))
-        clamped_target_y = max(20, min(canvas_target_y, canvas_height - 20))
-
-        # Stop any in-progress navigation
-        self._nav_animation_stop_event.set()
-        self._nav_animation_stop_event = threading.Event()
-
-        self._navigation_mode = "navigating"
-        self._navigation_bubble_text = ""
-
-        stop_event = self._nav_animation_stop_event
-
-        threading.Thread(
-            target=self._run_bezier_flight,
-            args=(clamped_target_x, clamped_target_y, label, stop_event),
-            daemon=True,
-        ).start()
-
-    def clear_navigation(self):
-        """Cancel any active navigation and return to cursor-following mode."""
-        self._nav_animation_stop_event.set()
-        self._nav_animation_stop_event = threading.Event()
-        self._navigation_mode = "following"
-        self._navigation_bubble_text = ""
-        self._redraw()
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Cursor tracking (~60 fps poll)
-    # ──────────────────────────────────────────────────────────────────────────
-
-    def _start_cursor_tracking(self):
-        self._stop_cursor_tracking()
-        self._schedule_cursor_update()
-
-    def _stop_cursor_tracking(self):
-        if self._cursor_tracker_timer_id is not None:
-            self._root.after_cancel(self._cursor_tracker_timer_id)
-            self._cursor_tracker_timer_id = None
-
-    def _schedule_cursor_update(self):
-        self._cursor_tracker_timer_id = self._root.after(
-            33, self._update_cursor_position  # 30fps is enough for cursor follow
-        )
-
-    def _update_cursor_position(self):
-        """Poll Windows cursor position and update canvas (~60 fps)."""
-        if self._navigation_mode != "following":
-            # Let the bezier animation control position during navigation
-            self._schedule_cursor_update()
-            return
-
-        try:
-            point = ctypes.wintypes.POINT()
-            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
-            # Convert screen coords to overlay-local coords
-            overlay_x = point.x - self._window.winfo_x()
-            overlay_y = point.y - self._window.winfo_y()
-            # Store TRUE logical position — no visual offset here
-            self._cursor_x = overlay_x
-            self._cursor_y = overlay_y
-        except Exception:
-            pass
-
-        self._redraw()
-        self._schedule_cursor_update()
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Bezier arc flight (mirrors animateBezierFlightArc in Swift)
-    # ──────────────────────────────────────────────────────────────────────────
-
-    def pause_navigation(self) -> None:
-        """
-        Stop any bezier flight and freeze the cursor in place.
-        Call this before programmatic clicks so pyautogui.moveTo is
-        the only thing moving the OS cursor.
-        """
-        self._nav_animation_stop_event.set()
-        self._nav_animation_stop_event = threading.Event()
-        self._navigation_mode = "following"
-        self._navigation_bubble_text = ""
-
-    def _run_bezier_flight(
-        self,
-        destination_x: int,
-        destination_y: int,
-        label: str,
-        stop_event: threading.Event,
-    ):
-        """
-        Animate the cursor along a quadratic bezier arc from its current
-        position to (destination_x, destination_y), then point and fly back.
-
-        Runs entirely on a daemon thread. Schedules redraws via root.after().
-        """
-        print(f"[Overlay] Animating cursor flight to ({destination_x}, {destination_y}) for '{label}'")
-        start_x = self._cursor_x
-        start_y = self._cursor_y
-
-        # Save the original OS cursor position before we move it
-        try:
-            point = wintypes.POINT()
-            ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
-            orig_os_x = point.x
-            orig_os_y = point.y
-        except Exception:
-            orig_os_x = start_x + self._window.winfo_x()
-            orig_os_y = start_y + self._window.winfo_y()
-
-        distance = math.hypot(destination_x - start_x, destination_y - start_y)
-
-        # Flight duration scales with distance: 0.6 s minimum, 1.4 s maximum
-        flight_duration_seconds = min(max(distance / 800.0, 0.6), 1.4)
-        frame_interval = 1.0 / 60.0
-        total_frames = int(flight_duration_seconds / frame_interval)
-
-        # Control point: midpoint lifted upward by up to 80 px
-        mid_x = (start_x + destination_x) / 2.0
-        mid_y = (start_y + destination_y) / 2.0
-        arc_height = min(distance * 0.2, 80.0)
-        control_x = mid_x
-        control_y = mid_y - arc_height
-
-        # ── Forward flight ──
-        for frame in range(total_frames + 1):
-            if stop_event.is_set():
-                return
-
-            linear_t = frame / total_frames
-            # Smoothstep easing: 3t² − 2t³
-            t = linear_t * linear_t * (3.0 - 2.0 * linear_t)
-
-            one_minus_t = 1.0 - t
-            bx = (
-                one_minus_t**2 * start_x
-                + 2 * one_minus_t * t * control_x
-                + t**2 * destination_x
-            )
-            by = (
-                one_minus_t**2 * start_y
-                + 2 * one_minus_t * t * control_y
-                + t**2 * destination_y
-            )
-
-            self._cursor_x = int(bx)
-            self._cursor_y = int(by)
-            
-            sx = self._cursor_x + self._window.winfo_x()
-            sy = self._cursor_y + self._window.winfo_y()
-            # Schedule both SetCursorPos AND redraw on the main thread together
-            self._root.after(16, lambda x=sx, y=sy: (
-                ctypes.windll.user32.SetCursorPos(x, y),
-                self._redraw(),
-            ))
-            time.sleep(frame_interval)
-
-        if stop_event.is_set():
-            return
-
-        # ── Arrived at target: show pointing bubble ──
-        self._navigation_mode = "pointing"
-        pointer_phrase = label if label else import_random_phrase()
-        self._root.after(0, lambda: self._stream_nav_bubble(pointer_phrase, stop_event))
-
-        # Hold pointing pose for 3 seconds
-        time.sleep(3.0)
-
-        if stop_event.is_set():
-            return
-
-        # ── Return flight back to cursor ──
-        self._navigation_mode = "navigating"
-        self._root.after(0, lambda: setattr(self, "_navigation_bubble_text", ""))
-
-        # Check if the user moved the mouse during the 3 second hold
-        try:
-            current_point = wintypes.POINT()
-            ctypes.windll.user32.GetCursorPos(ctypes.byref(current_point))
-            expected_x = self._cursor_x + self._window.winfo_x()
-            expected_y = self._cursor_y + self._window.winfo_y()
-            
-            # If they moved it more than 10 pixels, abort return flight
-            if math.hypot(current_point.x - expected_x, current_point.y - expected_y) > 10:
-                self._navigation_mode = "following"
-                self._navigation_bubble_text = ""
-                return
-        except Exception:
-            pass
-
-        # We want to return the mouse to where it was originally
-        return_x = orig_os_x - self._window.winfo_x() + 20
-        return_y = orig_os_y - self._window.winfo_y() + 20
-
-        return_start_x = self._cursor_x
-        return_start_y = self._cursor_y
-        ret_distance = math.hypot(return_x - return_start_x, return_y - return_start_y)
-        ret_duration = min(max(ret_distance / 800.0, 0.4), 1.0)
-        ret_frames = int(ret_duration / frame_interval)
-        ret_mid_x = (return_start_x + return_x) / 2.0
-        ret_mid_y = (return_start_y + return_y) / 2.0
-        ret_arc_height = min(ret_distance * 0.2, 60.0)
-        ret_control_x = ret_mid_x
-        ret_control_y = ret_mid_y - ret_arc_height
-
-        for frame in range(ret_frames + 1):
-            if stop_event.is_set():
-                break
-
-            linear_t = frame / max(ret_frames, 1)
-            t = linear_t * linear_t * (3.0 - 2.0 * linear_t)
-            one_minus_t = 1.0 - t
-
-            bx = (
-                one_minus_t**2 * return_start_x
-                + 2 * one_minus_t * t * ret_control_x
-                + t**2 * return_x
-            )
-            by = (
-                one_minus_t**2 * return_start_y
-                + 2 * one_minus_t * t * ret_control_y
-                + t**2 * return_y
-            )
-
-            self._cursor_x = int(bx)
-            self._cursor_y = int(by)
-            
-            sx = self._cursor_x + self._window.winfo_x()
-            sy = self._cursor_y + self._window.winfo_y()
-            # Schedule both SetCursorPos AND redraw on the main thread together
-            self._root.after(16, lambda x=sx, y=sy: (
-                ctypes.windll.user32.SetCursorPos(x, y),
-                self._redraw(),
-            ))
-            time.sleep(frame_interval)
-
-        # Return to normal following mode
-        self._navigation_mode = "following"
-        self._navigation_bubble_text = ""
-
-    def _stream_nav_bubble(self, phrase: str, stop_event: threading.Event):
-        """Stream navigation bubble text character-by-character (30–60 ms delay)."""
-        self._navigation_bubble_text = ""
-        self._redraw()
-
-        def stream_char(index: int):
-            if stop_event.is_set() or index >= len(phrase):
-                return
-            self._navigation_bubble_text += phrase[index]
-            self._redraw()
-            delay_ms = 40
-            self._root.after(delay_ms, lambda: stream_char(index + 1))
-
-        stream_char(0)
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Spinner animation
-    # ──────────────────────────────────────────────────────────────────────────
-
-    def _start_spinner_animation(self):
-        self._stop_spinner_animation()
-        self._animate_spinner()
-
-    def _stop_spinner_animation(self):
-        if self._spinner_timer_id is not None:
-            self._root.after_cancel(self._spinner_timer_id)
-            self._spinner_timer_id = None
-
-    def _animate_spinner(self):
-        self._spinner_angle = (self._spinner_angle + 12) % 360
-        self._redraw()
-        self._spinner_timer_id = self._root.after(22, self._animate_spinner)
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Canvas drawing
-    # ──────────────────────────────────────────────────────────────────────────
-
-    # Tags used exclusively by the cursor/bubble drawing layer (cleared every frame)
-    _CURSOR_TAGS = ("cursor_layer",)
 
     def _redraw(self):
-        """Redraw the cursor / bubble layer without touching persistent Phase 3 drawings.
+        c = self._canvas
+        c.delete("cursor_layer")
+        x, y = self._cursor_x, self._cursor_y
 
-        The cursor layer uses the tag ``cursor_layer`` so we can clear just those
-        items each frame.  Persistent drawings (bbox, graph_overlay, map_route,
-        annotation) keep their own tags and survive across redraws.
-        """
-        if self._canvas is None:
-            return
-            
-        # Don't redraw if the overlay window is not visible — saves tkinter event loop capacity
-        try:
-            if not self._window or not self._window.winfo_viewable():
-                return
-        except Exception:
-            return
+        # comet trail while flying
+        for i, (tx, ty) in enumerate(self._trail):
+            r = 1.5 + i * 0.45
+            c.create_oval(tx - r, ty - r, tx + r, ty + r, fill=ink.INK_SOFT, outline="",
+                          tags="cursor_layer")
 
-        canvas = self._canvas
-        canvas.delete("cursor_layer")
-
-        cx, cy = self._cursor_x, self._cursor_y
-        voice_state = self._voice_state
-
-        if voice_state == "listening":
-            self._draw_waveform(canvas, cx, cy)
-        elif voice_state == "processing":
-            self._draw_spinner(canvas, cx, cy)
+        state = self._voice_state
+        if state == "listening":
+            self._draw_listening(c, x, y)
+        elif state == "processing":
+            self._draw_pointer(c, x, y)
+            self._draw_thinking(c, x, y)
         else:
-            # idle or responding — draw the blue triangle
-            self._draw_triangle(canvas, cx, cy)
+            self._draw_pointer(c, x, y)
 
-        # Response text bubble (shown during "responding" state)
-        if voice_state == "responding" and self._response_text:
-            self._draw_speech_bubble(
-                canvas,
-                cx,
-                cy,
-                # Show last 120 characters to avoid overflow
-                self._response_text[-120:],
-            )
+        if self._mode == "pointing" and self._point_label:
+            self._draw_card(c, x + 18, y - 44, self._point_label, size=15, max_w=260)
+        elif state == "responding" and self._caption and self._mode == "following":
+            self._draw_card(c, x + 22, y + 26, self._caption, size=12, max_w=360)
 
-        # Navigation bubble (shown when pointing at an element)
-        if self._navigation_bubble_text:
-            self._draw_speech_bubble(canvas, cx, cy, self._navigation_bubble_text)
+    def _draw_pointer(self, c, x, y):
+        """A soft-cornered arrow, tilted like a hand pointing up-left."""
+        shape = [(0, 0), (0, 19), (5, 14.5), (9.5, 23), (13, 21.3), (8.6, 13), (15, 12.5)]
+        a = math.radians(-8)
+        pts = []
+        for px, py in shape:
+            pts.append(x + px * math.cos(a) - py * math.sin(a))
+            pts.append(y + px * math.sin(a) + py * math.cos(a))
+        shadow = [v + 2 for v in pts]
+        c.create_polygon(*shadow, fill=ink.SHADOW, outline="", stipple="gray50", tags="cursor_layer")
+        c.create_polygon(*pts, fill=ink.INK, outline=ink.PAPER, width=2, joinstyle="round",
+                         tags="cursor_layer")
 
-    def _draw_triangle(self, canvas: tk.Canvas, cx: int, cy: int):
-        """
-        Draw the equilateral triangle cursor at (cx, cy).
-        Matches the Triangle shape in OverlayWindow.swift.
-        """
-        # Apply visual offset so the triangle TIP sits on the logical cursor position
-        cx = cx + self._DRAW_OFFSET_X
-        cy = cy + self._DRAW_OFFSET_Y
+    def _draw_listening(self, c, x, y):
+        """A paper pill with five live bars."""
+        power = min(max(self._audio_power_level * 2.85, 0.0), 1.0) ** 0.76
+        w, h = 54, 26
+        l, t = x - 4, y - 4
+        c.create_polygon(*ink.flat(ink.rotated_rect(l, t, l + w, t + h, -2, radius=12)),
+                         fill=ink.PAPER, outline=ink.PAPER_EDGE, width=1.5, smooth=False,
+                         tags="cursor_layer")
+        prof = [0.45, 0.75, 1.0, 0.75, 0.45]
+        now = time.perf_counter()
+        for i, p in enumerate(prof):
+            jitter = 0.5 + 0.5 * math.sin(now * 9 + i * 1.7)
+            bh = 3 + (power * 13 + jitter * 2) * p
+            bx = l + 12 + i * 7
+            c.create_line(bx, t + h / 2 - bh / 2, bx, t + h / 2 + bh / 2, fill=ink.INK, width=3,
+                          capstyle="round", tags="cursor_layer")
 
-        size = 16
-        height = size * math.sqrt(3.0) / 2.0
+    def _draw_thinking(self, c, x, y):
+        """Three dots that bob in turn, just right of the pointer."""
+        now = time.perf_counter()
+        for i in range(3):
+            phase = now * 6 - i * 0.8
+            dy = -3 * max(0.0, math.sin(phase))
+            cx, cy = x + 24 + i * 9, y + 12 + dy
+            c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=ink.INK if i == 1 else ink.TEAL,
+                          outline="", tags="cursor_layer")
 
-        # Rotated -35° like the default Mac cursor angle
-        angle_rad = math.radians(-35)
+    def _draw_card(self, c, left, top, text, size=12, max_w=360, tag="cursor_layer"):
+        """A slightly tilted paper card with handwritten text."""
+        font = ink.hand_font(size)
+        lines = _wrap(text, font, max_w)[-3:]
+        lh = font.metrics("linespace")
+        w = max(font.measure(ln) for ln in lines) + 26
+        h = lh * len(lines) + 16
+        vw, vh = self._size
+        left = min(max(8, left), vw - w - 8)
+        top = min(max(8, top), vh - h - 8)
+        tilt = -1.2
+        c.create_polygon(*ink.flat(ink.rotated_rect(left + 3, top + 4, left + w + 3, top + h + 4, tilt)),
+                         fill=ink.SHADOW, outline="", stipple="gray50", tags=tag)
+        c.create_polygon(*ink.flat(ink.rotated_rect(left, top, left + w, top + h, tilt)),
+                         fill=ink.PAPER, outline=ink.PAPER_EDGE, width=1.5, tags=tag)
+        for i, ln in enumerate(lines):
+            c.create_text(left + 13, top + 8 + lh * i + lh / 2, text=ln, anchor="w", font=font,
+                          fill=ink.PAPER_EDGE, angle=-tilt, tags=tag)
 
-        def rotate(px, py):
-            rx = px * math.cos(angle_rad) - py * math.sin(angle_rad)
-            ry = px * math.sin(angle_rad) + py * math.cos(angle_rad)
-            return cx + rx, cy + ry
+    # ── Pointing flight ───────────────────────────────────────────────────────
 
-        top_x, top_y = rotate(0, -height / 1.5)
-        left_x, left_y = rotate(-size / 2, height / 3)
-        right_x, right_y = rotate(size / 2, height / 3)
+    def animate_point_to(self, target_screen_x: int, target_screen_y: int, label: str = ""):
+        """Fly the companion (not the real mouse) to a screen pixel and point."""
+        tx = target_screen_x - self._origin[0]
+        ty = target_screen_y - self._origin[1]
+        tx = max(12, min(tx, self._size[0] - 12))
+        ty = max(12, min(ty, self._size[1] - 12))
+        self.show()
+        self._flight_token += 1
+        token = self._flight_token
+        self._point_label = ""
+        print(f"[Overlay] Flying to ({target_screen_x}, {target_screen_y}) for '{label}'")
 
-        # Blue fill with a glow shadow (approximate with larger oval)
-        glow_radius = 10
-        canvas.create_oval(
-            cx - glow_radius,
-            cy - glow_radius,
-            cx + glow_radius,
-            cy + glow_radius,
-            fill="",
-            outline=CURSOR_BLUE,
-            width=6,
-            tags="cursor_layer",
-        )
+        def arrive():
+            self._mode = "pointing"
+            self._point_label = label or random.choice(_POINTER_PHRASES)
+            _earcon("pop")
+            self._root.after(int(_HOLD_SECONDS * 1000), lambda: self._fly_home(token))
 
-        canvas.create_polygon(
-            top_x,
-            top_y,
-            left_x,
-            left_y,
-            right_x,
-            right_y,
-            fill=CURSOR_BLUE,
-            outline="",
-            smooth=False,
-            tags="cursor_layer",
-        )
+        self._fly(tx, ty, token, arrive)
 
-    def _draw_waveform(self, canvas: tk.Canvas, cx: int, cy: int):
-        """
-        Draw a 5-bar audio waveform centred at (cx, cy).
-        Bar heights react to self._audio_power_level, matching BlueCursorWaveformView.
-        """
-        bar_count = 5
-        bar_width = 2
-        bar_spacing = 4
-        profile = [0.4, 0.7, 1.0, 0.7, 0.4]
+    def _fly(self, tx, ty, token, on_arrive):
+        sx, sy = self._cursor_x, self._cursor_y
+        dist = math.hypot(tx - sx, ty - sy)
+        duration = min(max(dist / 1100.0, 0.35), 1.0)
+        lift = min(dist * 0.22, 110.0)
+        cx, cy = (sx + tx) / 2, (sy + ty) / 2 - lift
+        start = time.perf_counter()
+        self._mode = "flying"
+        self._trail = []
 
-        power = max(self._audio_power_level * 2.85, 0.0)
-        power = min(power, 1.0) ** 0.76
+        def step():
+            if token != self._flight_token:
+                return
+            t = min(1.0, (time.perf_counter() - start) / duration)
+            e = t * t * (3 - 2 * t)
+            u = 1 - e
+            self._cursor_x = u * u * sx + 2 * u * e * cx + e * e * tx
+            self._cursor_y = u * u * sy + 2 * u * e * cy + e * e * ty
+            self._trail = (self._trail + [(self._cursor_x, self._cursor_y)])[-9:]
+            if t < 1.0:
+                self._flight_job = self._root.after(16, step)
+            else:
+                self._trail = []
+                on_arrive()
 
-        total_width = bar_count * bar_width + (bar_count - 1) * bar_spacing
-        start_x = cx - total_width // 2
+        step()
 
-        for i in range(bar_count):
-            bar_height = 3 + power * 10 * profile[i]
-            bar_left = start_x + i * (bar_width + bar_spacing)
-            bar_top = cy - bar_height / 2
-            bar_bottom = cy + bar_height / 2
+    def _fly_home(self, token):
+        if token != self._flight_token or self._mode != "pointing":
+            return
+        mx, my = self._mouse()
+        hx = mx - self._origin[0] + _FOLLOW_OFFSET[0]
+        hy = my - self._origin[1] + _FOLLOW_OFFSET[1]
+        self._point_label = ""
 
-            canvas.create_rectangle(
-                bar_left,
-                bar_top,
-                bar_left + bar_width,
-                bar_bottom,
-                fill=CURSOR_BLUE,
-                outline="",
-                tags="cursor_layer",
-            )
+        def done():
+            self._mode = "following"
 
-    def _draw_spinner(self, canvas: tk.Canvas, cx: int, cy: int):
-        """
-        Draw a spinning arc at (cx, cy) — mirrors BlueCursorSpinnerView.
-        """
-        radius = 7
-        start = self._spinner_angle
-        extent = 252  # 70% of a full circle (0.7 * 360)
+        self._fly(hx, hy, token, done)
 
-        canvas.create_arc(
-            cx - radius,
-            cy - radius,
-            cx + radius,
-            cy + radius,
-            start=start,
-            extent=extent,
-            style=tk.ARC,
-            outline=CURSOR_BLUE,
-            width=2,
-            tags="cursor_layer",
-        )
+    def clear_navigation(self):
+        self._flight_token += 1
+        self._mode = "following"
+        self._point_label = ""
+        self._trail = []
 
-    def _draw_speech_bubble(
-        self,
-        canvas: tk.Canvas,
-        cx: int,
-        cy: int,
-        text: str,
-    ):
-        """
-        Draw a dark speech bubble with the given text, positioned to the
-        right and above (cx, cy) — mirrors the Mac speech bubble layout.
-        """
+    def pause_navigation(self):
+        """Called before programmatic clicks: stop any flight, keep following."""
+        self.clear_navigation()
+
+    @property
+    def pointing_target(self):
+        """Companion position in screen pixels while it is pointing, else None."""
+        if self._mode != "pointing":
+            return None
+        return int(self._cursor_x + self._origin[0]), int(self._cursor_y + self._origin[1])
+
+    # ── Feedback toast (click verification) ───────────────────────────────────
+
+    def toast(self, text: str, good: bool = True, ms: int = 1800):
+        self.show()
+        c = self._canvas
+        c.delete("toast")
+        if self._toast_job:
+            self._root.after_cancel(self._toast_job)
+        mx, my = self._mouse()
+        x, y = mx - self._origin[0] + 24, my - self._origin[1] - 50
+        self._draw_card(c, x, y, ("✓ " if good else "") + text, size=14, max_w=280, tag="toast")
+        self._toast_job = self._root.after(ms, lambda: c.delete("toast"))
+
+    # ── Ink marks ─────────────────────────────────────────────────────────────
+
+    def _add(self, points, color=ink.INK, width=4.0, tag="annotation", duration=None, delay=0.0,
+             stipple="", bleed=True):
+        self.show()
+        self._cancel_linger()
+        length = sum(math.dist(points[i], points[i + 1]) for i in range(len(points) - 1))
+        dur = duration if duration is not None else min(max(length / 900.0, 0.25), 0.9)
+        s = ink.InkStroke(self._canvas, points, color=color, width=width, tags=(tag,), duration=dur,
+                          delay=delay, stipple=stipple, bleed=bleed)
+        self._strokes.append(s)
+        # Every mark erases itself INK_LIFETIME_MS after it finishes drawing.
+        self._root.after(int((delay + dur) * 1000) + INK_LIFETIME_MS, lambda: self._expire(s))
+        return dur
+
+    def _expire(self, stroke):
+        if stroke in self._strokes:
+            self._strokes.remove(stroke)
+            stroke.erase()
+        if not self._strokes and not self._canvas.find_withtag("ink_label"):
+            self._root.after(500, self._hide_if_quiet)
+
+    def _label(self, x, y, text, color=ink.INK, tag="annotation", delay=0.0, anchor="sw"):
+        """Handwritten label on a small paper chip; appears after its stroke."""
         if not text:
             return
 
-        font = ("Segoe UI", 10)
-        padding_x = 8
-        padding_y = 4
-        bubble_offset_x = 10
-        bubble_offset_y = -40
-
-        # Measure text (approximate: 6.5 px per char, 14 px height for Segoe 10)
-        char_width_estimate = 6.5
-        text_width = int(len(text) * char_width_estimate)
-        text_height = 14
-
-        bubble_x = cx + bubble_offset_x
-        bubble_y = cy + bubble_offset_y
-
-        rect_left = bubble_x - padding_x
-        rect_top = bubble_y - padding_y
-        rect_right = bubble_x + text_width + padding_x
-        rect_bottom = bubble_y + text_height + padding_y
-
-        # Clamp to screen
-        screen_width = canvas.winfo_width() or 1920
-        if rect_right > screen_width - 10:
-            shift = rect_right - (screen_width - 10)
-            rect_left -= shift
-            rect_right -= shift
-            bubble_x -= shift
-
-        canvas.create_rectangle(
-            rect_left,
-            rect_top,
-            rect_right,
-            rect_bottom,
-            fill=BUBBLE_BG_COLOR,
-            outline=CURSOR_BLUE,
-            width=1,
-            tags="cursor_layer",
-        )
-        canvas.create_text(
-            bubble_x,
-            bubble_y + text_height // 2,
-            text=text,
-            fill=TEXT_PRIMARY_COLOR,
-            anchor="w",
-            font=font,
-            tags="cursor_layer",
-        )
-
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # Phase 3 — Bounding boxes
-    # ──────────────────────────────────────────────────────────────────────────
-
-    def _cancel_bbox_clear(self):
-        """Helper to cancel any pending auto-clears."""
-        if self._bbox_clear_timer_id is not None:
-            self._root.after_cancel(self._bbox_clear_timer_id)
-            self._bbox_clear_timer_id = None
-
-    def draw_bounding_box(
-        self,
-        x1: int,
-        y1: int,
-        x2: int,
-        y2: int,
-        label: str = "",
-        color: str = "#3b82f6",
-        auto_clear_ms: int = 5000,
-    ) -> None:
-        """
-        Draw a glowing labelled bounding box on the overlay.
-
-        Uses stipple for the fill since tkinter Canvas does not support true
-        RGBA transparency.  Auto-clears after *auto_clear_ms* milliseconds.
-        """
-        print(f"[Overlay] Drawing bounding box at ({x1}, {y1})-({x2}, {y2}) label='{label}'")
-        if self._canvas is None:
-            return
-
-        canvas = self._canvas
-
-        # Outer glow — large stipple rectangle gives a soft halo effect
-        canvas.create_rectangle(
-            x1 - 2, y1 - 2, x2 + 2, y2 + 2,
-            outline=color,
-            width=1,
-            stipple="gray25",
-            fill=color,
-            tags="bbox",
-        )
-        # Sharp inner border with hollow fill so content stays visible
-        canvas.create_rectangle(
-            x1, y1, x2, y2,
-            outline=color,
-            width=2,
-            fill="",
-            tags="bbox",
-        )
-
-        # Label chip above the box
-        if label:
-            chip_w = len(label) * 8 + 12
-            chip_h = 20
-            canvas.create_rectangle(
-                x1, y1 - chip_h, x1 + chip_w, y1,
-                fill=color,
-                outline="",
-                tags="bbox",
+        def put():
+            c = self._canvas
+            font = ink.hand_font(14)
+            w = font.measure(text) + 16
+            h = font.metrics("linespace") + 6
+            left = x if anchor.endswith("w") else x - w
+            top = y - h if anchor.startswith("s") else y
+            left = min(max(6, left), self._size[0] - w - 6)
+            top = min(max(6, top), self._size[1] - h - 6)
+            tilt = -2.5
+            items = (
+                c.create_polygon(*ink.flat(ink.rotated_rect(left, top, left + w, top + h, tilt, radius=7)),
+                                 fill=ink.PAPER, outline=color, width=1.5, tags=(tag, "ink_label")),
+                c.create_text(left + w / 2, top + h / 2, text=text, font=font, fill=ink.PAPER_EDGE,
+                              angle=-tilt, tags=(tag, "ink_label")),
             )
-            canvas.create_text(
-                x1 + 6, y1 - chip_h // 2,
-                text=label,
-                fill="white",
-                font=("Segoe UI", 9, "bold"),
-                anchor="w",
-                tags="bbox",
-            )
+            self._root.after(INK_LIFETIME_MS, lambda: [c.delete(i) for i in items])
 
-        # Schedule auto-clear
-        self._cancel_bbox_clear()
-        self._bbox_clear_timer_id = self._root.after(
-            auto_clear_ms, self.clear_bounding_boxes
-        )
+        self._root.after(int(delay * 1000), put)
 
-    def clear_bounding_boxes(self) -> None:
-        """Remove all bounding box drawings from the overlay."""
+    def draw_bounding_box(self, x1, y1, x2, y2, label: str = "", color: str = ink.INK,
+                          auto_clear_ms: int = 0):
+        print(f"[Overlay] Box ({x1}, {y1})-({x2}, {y2}) '{label}'")
+        dur = self._add(ink.rough_rect(x1, y1, x2, y2), color=ink.INK, width=3.5, tag="bbox")
+        self._label(x1 - 6, y1 - 10, label, tag="bbox", delay=dur * 0.8)
+        _earcon("pop")
+
+    def draw_circle(self, cx, cy, radius, color: str = ink.INK, label: str = ""):
+        print(f"[Overlay] Ring ({cx}, {cy}) r={radius} '{label}'")
+        r = max(14, radius)
+        dur = self._add(ink.rough_ellipse(cx, cy, r * 1.08, r * 0.92), width=4.0)
+        self._label(cx + r * 0.6, cy - r * 0.85, label, delay=dur * 0.8)
+        _earcon("pop")
+
+    def draw_arrow(self, x1, y1, x2, y2, color: str = ink.INK, label: str = ""):
+        print(f"[Overlay] Arrow ({x1}, {y1}) -> ({x2}, {y2}) '{label}'")
+        shaft = ink.curved_arrow(x1, y1, x2, y2)
+        dur = self._add(shaft, width=4.0)
+        left, right = ink.arrow_head(shaft)
+        self._add(left, width=4.0, duration=0.12, delay=dur)
+        self._add(right, width=4.0, duration=0.12, delay=dur + 0.1)
+        anchor = "se" if x1 > x2 else "sw"
+        self._label(x1, y1 - 8, label, delay=0.1, anchor=anchor)
+        _earcon("pop")
+
+    def draw_line(self, x1, y1, x2, y2, color: str = ink.TEAL, label: str = ""):
+        print(f"[Overlay] Line ({x1}, {y1}) -> ({x2}, {y2}) '{label}'")
+        dur = self._add(ink.rough_line(x1, y1, x2, y2), color=ink.TEAL, width=3.5)
+        self._label((x1 + x2) / 2, (y1 + y2) / 2 - 8, label, color=ink.TEAL, delay=dur)
+
+    def draw_highlight(self, x1, y1, x2, y2, color: str = ink.MARKER):
+        """Highlighter: a few overlapping marker passes across the region."""
+        print(f"[Overlay] Highlight ({x1}, {y1})-({x2}, {y2})")
+        l, r_ = min(x1, x2), max(x1, x2)
+        t, b = min(y1, y2), max(y1, y2)
+        h = max(8, b - t)
+        passes = max(1, min(6, int(math.ceil(h / 22))))
+        band = h / passes
+        delay = 0.0
+        for i in range(passes):
+            yy = t + band * (i + 0.5)
+            pts = ink.rough_line(l - 4, yy + 1.5, r_ + 4, yy - 1.5, bow=0.01, wobble=0.6)
+            if i % 2:
+                pts.reverse()
+            delay += self._add(pts, color=ink.MARKER, width=band + 4, stipple="gray50", bleed=False,
+                               delay=delay, duration=0.22) * 0.9
+
+    def clear_bounding_boxes(self):
+        self._erase_tag("bbox")
+
+    def clear_annotations(self):
+        self._erase_tag("annotation")
+
+    def clear_ink(self):
+        """Erase every hand-drawn mark (barge-in or a new question)."""
+        for s in list(self._strokes):
+            s.erase(0.2)
+        self._strokes.clear()
         if self._canvas is not None:
-            self._canvas.delete("bbox")
-        self._bbox_clear_timer_id = None
+            self._canvas.delete("ink_label")
+            self._canvas.delete("toast")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Phase 3 — Graph / image overlay
-    # ──────────────────────────────────────────────────────────────────────────
+    def _erase_tag(self, tag):
+        keep = []
+        for s in self._strokes:
+            if tag in s.tags:
+                s.erase()
+            else:
+                keep.append(s)
+        self._strokes = keep
+        if self._canvas is not None:
+            for item in self._canvas.find_withtag(tag):
+                if "ink_label" in self._canvas.gettags(item):
+                    self._canvas.delete(item)
 
-    def display_image_on_overlay(
-        self,
-        image_path: str,
-        x: int | None = None,
-        y: int | None = None,
-    ) -> None:
-        """
-        Load a PNG from *image_path* and pin it on the overlay canvas.
+    def _clear_all_now(self):
+        for s in self._strokes:
+            s.delete()
+        self._strokes.clear()
+        if self._canvas is not None:
+            self._canvas.delete("ink_label")
+            self._canvas.delete("toast")
 
-        A dismiss (✕) button is drawn in the top-right corner of the image.
-        Clicking anywhere on the image or the button clears all graph overlays.
-        """
-        if self._canvas is None:
-            return
+    # ── Graph images ──────────────────────────────────────────────────────────
 
+    def display_image_on_overlay(self, image_path: str, x: int | None = None, y: int | None = None):
+        """Pin a PNG (graph) on a paper card. Click it to dismiss."""
         try:
-            from PIL import Image, ImageTk
             import os
+
+            from PIL import Image, ImageTk
 
             img = Image.open(image_path)
             photo = ImageTk.PhotoImage(img)
-
-            screen_w = self._window.winfo_screenwidth()
-            screen_h = self._window.winfo_screenheight()
-            px = x if x is not None else (screen_w - img.width) // 2
-            py = y if y is not None else (screen_h - img.height) // 2
-
-            # Keep reference alive so GC doesn't collect the image
             self._graph_photos.append(photo)
-
-            canvas = self._canvas
-            canvas.create_image(
-                px, py, image=photo, anchor="nw", tags="graph_overlay"
-            )
-
-            # Dismiss button
-            btn_x = px + img.width - 30
-            btn_y = py
-            canvas.create_rectangle(
-                btn_x, btn_y, btn_x + 30, btn_y + 24,
-                fill="#ef4444",
-                outline="",
-                tags="graph_overlay",
-            )
-            canvas.create_text(
-                btn_x + 15, btn_y + 12,
-                text="✕",
-                fill="white",
-                font=("Segoe UI", 10, "bold"),
-                tags="graph_overlay",
-            )
-            canvas.tag_bind(
-                "graph_overlay", "<Button-1>", lambda _e: self.clear_graphs()
-            )
-
-            # Clean up the temp file after loading
+            self.show()
+            sw, sh = self._size
+            px = x if x is not None else (sw - img.width) // 2
+            py = y if y is not None else (sh - img.height) // 2
+            c = self._canvas
+            pad = 10
+            c.create_polygon(*ink.flat(ink.rotated_rect(px - pad + 4, py - pad + 5, px + img.width + pad + 4,
+                                                        py + img.height + pad + 5, -1)),
+                             fill=ink.SHADOW, stipple="gray50", outline="", tags="graph_overlay")
+            c.create_polygon(*ink.flat(ink.rotated_rect(px - pad, py - pad, px + img.width + pad,
+                                                        py + img.height + pad, -1)),
+                             fill=ink.PAPER, outline=ink.PAPER_EDGE, width=1.5, tags="graph_overlay")
+            c.create_image(px, py, image=photo, anchor="nw", tags="graph_overlay")
+            c.create_text(px + img.width - 6, py + 4, text="✕  close", anchor="ne",
+                          font=ink.hand_font(12), fill=ink.INK, tags="graph_overlay")
+            c.tag_bind("graph_overlay", "<Button-1>", lambda _e: self.clear_graphs())
+            self._root.after(INK_LIFETIME_MS, self.clear_graphs)
             try:
                 os.unlink(image_path)
             except OSError:
                 pass
-
         except Exception as err:
             print(f"[Overlay] display_image_on_overlay failed: {err}")
 
-    def clear_graphs(self) -> None:
-        """Remove all graph/image overlays from the canvas."""
+    def clear_graphs(self):
         if self._canvas is not None:
             self._canvas.delete("graph_overlay")
         self._graph_photos.clear()
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Phase 3 — Map route drawing
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── Map route ─────────────────────────────────────────────────────────────
 
-    def draw_route(
-        self,
-        waypoints: list[tuple[int, int]],
-        color: str = "#3b82f6",
-    ) -> None:
-        """
-        Draw a route polyline on the overlay.
-
-        Parameters
-        ----------
-        waypoints: List of (px, py) screen pixel coordinates.
-        color:     Hex colour for the route line.
-        """
+    def draw_route(self, waypoints: list, color: str = ink.TEAL):
         if self._canvas is None or len(waypoints) < 2:
             return
+        self._add([tuple(p) for p in waypoints], color=ink.TEAL, width=5, tag="map_route", duration=1.4)
+        c = self._canvas
+        (ox, oy), (dx, dy) = waypoints[0], waypoints[-1]
+        c.create_oval(ox - 7, oy - 7, ox + 7, oy + 7, fill=ink.TEAL, outline=ink.PAPER, width=2,
+                      tags="map_route")
+        c.create_oval(dx - 8, dy - 8, dx + 8, dy + 8, fill=ink.INK, outline=ink.PAPER, width=2,
+                      tags="map_route")
 
-        canvas = self._canvas
-
-        # Outer glow — wider stippled line
-        for i in range(len(waypoints) - 1):
-            ax, ay = waypoints[i]
-            bx, by = waypoints[i + 1]
-            canvas.create_line(
-                ax, ay, bx, by,
-                fill=color,
-                width=6,
-                smooth=True,
-                stipple="gray50",
-                tags="map_route",
-            )
-
-        # Core white line on top
-        flat_coords = [coord for point in waypoints for coord in point]
-        canvas.create_line(
-            *flat_coords,
-            fill="white",
-            width=2,
-            smooth=True,
-            tags="map_route",
-        )
-
-        # Origin dot (green)
-        ox, oy = waypoints[0]
-        canvas.create_oval(
-            ox - 7, oy - 7, ox + 7, oy + 7,
-            fill="#22c55e",
-            outline="white",
-            width=2,
-            tags="map_route",
-        )
-
-        # Destination dot (red)
-        dx, dy = waypoints[-1]
-        canvas.create_oval(
-            dx - 7, dy - 7, dx + 7, dy + 7,
-            fill="#ef4444",
-            outline="white",
-            width=2,
-            tags="map_route",
-        )
-
-    def clear_route(self) -> None:
-        """Remove the route polyline from the canvas."""
+    def clear_route(self):
+        self._erase_tag("map_route")
         if self._canvas is not None:
             self._canvas.delete("map_route")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Phase 3 — Freehand annotations
-    # ──────────────────────────────────────────────────────────────────────────
 
-    def draw_circle(
-        self,
-        cx: int,
-        cy: int,
-        radius: int,
-        color: str = "#FF3366",
-        label: str = "",
-    ) -> None:
-        """Draw a circle annotation on the overlay."""
-        print(f"[Overlay] Drawing circle at ({cx}, {cy}) radius={radius} label='{label}'")
-        self._cancel_bbox_clear()
-        if self._canvas is None:
-            return
-        canvas = self._canvas
-        canvas.create_oval(
-            cx - radius, cy - radius, cx + radius, cy + radius,
-            outline=color,
-            width=3,
-            tags="annotation",
-        )
-        if label:
-            canvas.create_text(
-                cx, cy - radius - 14,
-                text=label,
-                fill=color,
-                font=("Segoe UI", 10, "bold"),
-                tags="annotation",
-            )
-
-    def draw_arrow(
-        self,
-        x1: int,
-        y1: int,
-        x2: int,
-        y2: int,
-        color: str = "#FF3366",
-        label: str = "",
-    ) -> None:
-        """Draw an arrow annotation on the overlay."""
-        print(f"[Overlay] Drawing arrow from ({x1}, {y1}) to ({x2}, {y2}) label='{label}'")
-        self._cancel_bbox_clear()
-        if self._canvas is None:
-            return
-        canvas = self._canvas
-        canvas.create_line(
-            x1, y1, x2, y2,
-            fill=color,
-            width=3,
-            arrow=tk.LAST,
-            arrowshape=(12, 14, 5),
-            tags="annotation",
-        )
-        if label:
-            canvas.create_text(
-                (x1 + x2) // 2 + 5, (y1 + y2) // 2 - 12,
-                text=label,
-                fill=color,
-                font=("Segoe UI", 9, "bold"),
-                tags="annotation",
-            )
-
-    def draw_highlight(
-        self,
-        x1: int,
-        y1: int,
-        x2: int,
-        y2: int,
-        color: str = "#FFCC00",
-    ) -> None:
-        """Draw a semi-transparent highlight bar using stipple pattern."""
-        print(f"[Overlay] Drawing highlight at ({x1}, {y1})-({x2}, {y2})")
-        self._cancel_bbox_clear()
-        if self._canvas is None:
-            return
-        self._canvas.create_rectangle(
-            x1, y1, x2, y2,
-            fill=color,
-            outline="",
-            stipple="gray50",
-            tags="annotation",
-        )
-
-    def draw_line(
-        self,
-        x1: int,
-        y1: int,
-        x2: int,
-        y2: int,
-        color: str = "#00FFFF",
-        label: str = "",
-    ) -> None:
-        """Draw a straight line annotation on the overlay."""
-        print(f"[Overlay] Drawing line from ({x1}, {y1}) to ({x2}, {y2}) label='{label}'")
-        self._cancel_bbox_clear()
-        if self._canvas is None:
-            return
-        canvas = self._canvas
-        canvas.create_line(
-            x1, y1, x2, y2,
-            fill=color,
-            width=2,
-            tags="annotation",
-        )
-        if label:
-            canvas.create_text(
-                (x1 + x2) // 2 + 5, (y1 + y2) // 2 - 10,
-                text=label,
-                fill=color,
-                font=("Segoe UI", 9, "bold"),
-                tags="annotation",
-            )
-
-    def clear_annotations(self) -> None:
-        """Remove all freehand annotation drawings from the overlay."""
-        if self._canvas is not None:
-            self._canvas.delete("annotation")
+def _wrap(text: str, font, max_w: int) -> list:
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        trial = f"{cur} {w}".strip()
+        if font.measure(trial) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or [""]
 
 
-def import_random_phrase() -> str:
-    """Return a random pointer phrase (imported lazily to avoid circular deps)."""
-    import random
-
+def import_random_phrase() -> str:  # kept for older imports
     return random.choice(_POINTER_PHRASES)

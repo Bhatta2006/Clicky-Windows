@@ -1,12 +1,12 @@
 """
-gemini_api.py — Google Gemini Flash 2.0 vision API client with SSE streaming.
+gemini_api.py — Google Gemini vision + audio client with SSE streaming.
 
-FIX v2: maxOutputTokens raised from 1024 → 2048.
-The original 1024 limit was too small for responses that include long spoken
-text AND one or more action tags (e.g. [ARROW:...]). The tag would be emitted
-near the end and get silently truncated, so tag_router never saw it.
-
-Everything else is unchanged from the original.
+* The API key is sent in the ``x-goog-api-key`` header, never in the URL, so
+  it can't show up in logs or exception messages.
+* HTTP failures are turned into short, readable reasons (GeminiError) that the
+  UI shows the user.
+* ``extra_parts`` lets the caller add context (the active app, a region the
+  user highlighted) to the current turn.
 """
 
 import base64
@@ -16,11 +16,91 @@ from typing import Callable, List, Optional, Tuple
 
 import requests
 
-from config import WORKER_CHAT_URL, GEMINI_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL
+from config import (
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    GEMINI_THINKING,
+    OPENROUTER_API_KEY,
+    OPENROUTER_MODEL,
+    WORKER_BASE_URL,
+    gemini_chat_url,
+    gemini_request_key,
+    VERTEX_API_KEY,
+    VERTEX_PROJECT_ID,
+    gemini_key_problem,
+    is_gemini_model,
+)
+
+
+_NO_THINKING_CONFIG: set = set()  # models that rejected a thinkingConfig this session
+
+
+def _thinking_config(model: str) -> Optional[dict]:
+    """
+    Spoken replies are short, so Gemini's "thinking" pass mostly adds delay.
+    GEMINI_THINKING in .env: "off" (default, fastest), "low", or "default"
+    (leave the model's own setting).
+    """
+    mode = GEMINI_THINKING
+    name = model.lower()
+    if mode == "default" or model in _NO_THINKING_CONFIG:
+        return None
+    if name.startswith("gemini-2.5"):
+        if "pro" in name:  # 2.5 Pro can't switch thinking off; 128 is its minimum
+            return {"thinkingBudget": 128}
+        return {"thinkingBudget": 0 if mode == "off" else 512}
+    if name.startswith("gemini-3"):
+        if "pro" in name:  # Pro models can't go below "low"
+            return {"thinkingLevel": "low"}
+        return {"thinkingLevel": "minimal" if mode == "off" else "low"}
+    return None
+
+
+class GeminiError(Exception):
+    """A failure whose message is safe and useful to show the user."""
+
+
+def _scrub(text) -> str:
+    """Remove the API key from any text before it is printed."""
+    text = str(text)
+    for secret, tag in ((GEMINI_API_KEY, "<key>"), (VERTEX_API_KEY, "<key>"), (VERTEX_PROJECT_ID, "<project>")):
+        if secret:
+            text = text.replace(secret, tag)
+    return re.sub(r"key=[^&\s]+", "key=<key>", text)
+
+
+def _explain_http_error(response) -> str:
+    code = response.status_code
+    detail, reasons = "", set()
+    try:
+        err = response.json().get("error", {})
+        detail = err.get("message", "")
+        reasons = {d.get("reason") for d in err.get("details", []) if isinstance(d, dict)}
+    except Exception:
+        pass
+    if "API_KEY_SERVICE_BLOCKED" in reasons:
+        return ("Your Google API key is restricted and blocks Gemini. In Google Cloud Console > "
+                "Credentials, allow 'Generative Language API' for this key, or make a key at "
+                "aistudio.google.com/apikey.")
+    if "SERVICE_DISABLED" in reasons:
+        return ("The Gemini API isn't enabled for this key's Google Cloud project. Enable "
+                "'Generative Language API' in the console, or make a key at aistudio.google.com/apikey.")
+    if "API_KEY_INVALID" in reasons:
+        return "Gemini says GEMINI_API_KEY is invalid. Copy it again from aistudio.google.com/apikey."
+    if code in (401, 403):
+        return (f"Gemini rejected the API key ({code}). "
+                + (gemini_key_problem() or "Check GEMINI_API_KEY in .env."))
+    if code == 404:
+        return "Gemini model not found. Set GEMINI_MODEL in .env to a current model."
+    if code == 400 and "location" in detail.lower():
+        return "Gemini isn't available in your region."
+    if code == 429:
+        return "Gemini rate limit or quota reached. Wait a bit and try again."
+    return f"Gemini error {code}: {_scrub(detail)[:160]}"
 
 
 _POINT_TAG_PATTERN = re.compile(
-    r"\[POINT:(\d+)\s*,\s*(\d+):([^\]:]+?)(?::screen(\d+))?\]",
+    r"\[POINT:(\d+)\s*,\s*(\d+)(?::([^\]:]+?))?(?::screen(\d+))?\]",
     re.IGNORECASE,
 )
 _POINT_NONE_PATTERN = re.compile(r"\[POINT:none\]", re.IGNORECASE)
@@ -43,6 +123,9 @@ class PointingParseResult:
 class GeminiAPI:
     def __init__(self, model: str = GEMINI_MODEL):
         self.model = model
+        # One keep-alive session for every turn: reuses the TCP + TLS
+        # connection to Google instead of a fresh handshake per request.
+        self._http = requests.Session()
 
     def stream_chat(
         self,
@@ -51,26 +134,33 @@ class GeminiAPI:
         conversation_history: List[dict],
         system_prompt: str,
         on_text_chunk: Callable[[str], None],
+        extra_parts: Optional[List[dict]] = None,
     ) -> Tuple[str, PointingParseResult]:
-        if self.model != GEMINI_MODEL:
+        if not is_gemini_model(self.model):
             return self._openrouter_stream_chat(
                 audio_wav_bytes, screenshots, conversation_history,
-                system_prompt, on_text_chunk,
+                system_prompt, on_text_chunk, extra_parts,
             )
 
         try:
             payload = self._build_request_payload(
-                audio_wav_bytes, screenshots, conversation_history, system_prompt
+                audio_wav_bytes, screenshots, conversation_history, system_prompt,
+                extra_parts,
             )
             full_response_text = self._stream_response(payload, on_text_chunk)
             pointing_result    = self.parse_pointing_coordinates(full_response_text)
             return full_response_text, pointing_result
         except Exception as e:
-            print(f"[Gemini] Primary request failed: {e}. Falling back to OpenRouter ({OPENROUTER_MODEL})...")
+            print(f"[Gemini] Request failed: {_scrub(e)}")
+            if not isinstance(e, GeminiError):
+                e = GeminiError(_scrub(e)[:200])
+            if not OPENROUTER_API_KEY:
+                raise e
+            print(f"[Gemini] Falling back to OpenRouter ({OPENROUTER_MODEL})...")
             try:
                 return self._openrouter_stream_chat(
                     audio_wav_bytes, screenshots, conversation_history,
-                    system_prompt, on_text_chunk,
+                    system_prompt, on_text_chunk, extra_parts,
                 )
             except Exception as fallback_error:
                 print(f"[Fallback] OpenRouter fallback failed: {fallback_error}")
@@ -83,9 +173,10 @@ class GeminiAPI:
         conversation_history: List[dict],
         system_prompt: str,
         on_text_chunk: Callable[[str], None],
+        extra_parts: Optional[List[dict]] = None,
     ) -> Tuple[str, PointingParseResult]:
         if not OPENROUTER_API_KEY:
-            raise Exception("OPENROUTER_API_KEY is not configured in settings.")
+            raise GeminiError("OPENROUTER_API_KEY is not set in .env, so this model can't be used.")
 
         user_text = ""
         if audio_wav_bytes:
@@ -109,6 +200,10 @@ class GeminiAPI:
         for msg in conversation_history:
             messages.append({"role": msg["role"], "content": msg["content"]})
 
+        extra_text = "\n".join(p["text"] for p in (extra_parts or []) if "text" in p)
+        if extra_text:
+            user_text = (user_text + "\n\n" + extra_text).strip()
+
         if screenshots:
             content_array = []
             if user_text:
@@ -123,7 +218,7 @@ class GeminiAPI:
         else:
             messages.append({"role": "user", "content": user_text})
 
-        actual_model = self.model if self.model != GEMINI_MODEL else OPENROUTER_MODEL
+        actual_model = OPENROUTER_MODEL if is_gemini_model(self.model) else self.model
         print(f"[OpenRouter] Querying model: {actual_model}")
         from openrouter import OpenRouter
         client = OpenRouter(api_key=OPENROUTER_API_KEY)
@@ -170,6 +265,7 @@ class GeminiAPI:
         screenshots,
         conversation_history: List[dict],
         system_prompt: str,
+        extra_parts: Optional[List[dict]] = None,
     ) -> dict:
         gemini_history = []
         for msg in conversation_history:
@@ -182,6 +278,8 @@ class GeminiAPI:
             b64_data = base64.b64encode(capture.jpeg_bytes).decode("utf-8")
             current_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64_data}})
             current_parts.append({"text": capture.label})
+
+        current_parts.extend(extra_parts or [])
 
         if audio_wav_bytes:
             b64_audio = base64.b64encode(audio_wav_bytes).decode("utf-8")
@@ -200,44 +298,69 @@ class GeminiAPI:
             f"model={self.model}"
         )
 
+        generation_config = {
+            # 2048 so action tags at the end of a reply are never cut off.
+            "maxOutputTokens": 2048,
+        }
+        thinking = _thinking_config(self.model)
+        if thinking:
+            generation_config["thinkingConfig"] = thinking
+
         return {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
-            "generationConfig": {
-                # ↑ Raised from 1024 → 2048 so action tags at the end of the
-                #   response are never truncated before the closing ] is emitted.
-                "maxOutputTokens": 2048,
-            },
+            "generationConfig": generation_config,
         }
 
     def _stream_response(self, payload: dict, on_text_chunk: Callable[[str], None]) -> str:
         accumulated_text = ""
 
+        if not WORKER_BASE_URL:
+            problem = gemini_key_problem()
+            if problem:
+                raise GeminiError(problem)
+
+        headers = {"Accept": "text/event-stream"}
+        key = gemini_request_key()
+        if key and not WORKER_BASE_URL:
+            headers["x-goog-api-key"] = key
+
         max_retries = 3
         for attempt in range(max_retries):
             try:
-                response = requests.post(
-                    WORKER_CHAT_URL,
+                response = self._http.post(
+                    gemini_chat_url(self.model),
                     json=payload,
                     stream=True,
                     timeout=(10, 120),
-                    headers={"Accept": "text/event-stream"},
+                    headers=headers,
                 )
+            except requests.exceptions.RequestException as net_err:
+                raise GeminiError("Couldn't reach Gemini. Check your internet connection.") from net_err
 
-                if response.status_code == 429:
-                    wait = 5 * (attempt + 1)
-                    print(f"[Gemini] Rate limited (429). Retrying in {wait}s… (attempt {attempt+1}/{max_retries})")
-                    response.close()
-                    import time
-                    time.sleep(wait)
-                    continue
+            if response.status_code in (429, 500, 503) and attempt < max_retries - 1:
+                wait = 3 * (attempt + 1)
+                print(f"[Gemini] HTTP {response.status_code}. Retrying in {wait}s "
+                      f"(attempt {attempt + 1}/{max_retries})")
+                response.close()
+                import time
+                time.sleep(wait)
+                continue
 
-                response.raise_for_status()
-                break
-            except requests.exceptions.HTTPError:
-                raise
-        else:
-            raise Exception("Gemini API rate limit exceeded after retries.")
+            if (response.status_code == 400
+                    and "thinkingConfig" in payload.get("generationConfig", {})):
+                # This model doesn't accept our thinking setting: retry with its default.
+                print(f"[Gemini] {self.model} rejected the thinking setting; using its default.")
+                _NO_THINKING_CONFIG.add(self.model)
+                payload["generationConfig"].pop("thinkingConfig", None)
+                response.close()
+                continue
+
+            if response.status_code >= 400:
+                reason = _explain_http_error(response)
+                response.close()
+                raise GeminiError(reason)
+            break
 
         with response:
             for raw_line in response.iter_lines(decode_unicode=True):

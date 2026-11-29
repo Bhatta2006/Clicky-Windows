@@ -1,143 +1,155 @@
 """
 tts_client.py — Sarvam AI Text-to-Speech client for Clicky Windows.
 
-Uses Sarvam AI TTS API with a streaming architecture:
-- Thread 1 (Main): Enqueues sentences
-- Thread 2 (Synth Worker): Calls Sarvam API and enqueues MP3 files
-- Thread 3 (Playback Worker): Plays MP3s back-to-back with no gap
+Streaming architecture:
+- Caller thread    : enqueue_sentence(text, on_done, on_start)
+- Synth worker     : calls Sarvam and queues MP3 files
+- Playback worker  : plays MP3s back-to-back
+
+``on_start`` fires the moment a sentence begins playing (or would have, if
+synthesis failed), which is what lets the overlay draw in step with speech.
+
+``stop_playback`` bumps a generation counter, so a sentence that was still
+being synthesised when the user interrupted is thrown away instead of
+playing late.
 """
 
 import os
 import queue
 import tempfile
 import threading
+import time
+
 import requests
 
-import pygame
+try:
+    import pygame
 
-# Initialise pygame mixer once at module load
-pygame.mixer.pre_init(frequency=22050, size=-16, channels=1, buffer=2048)
-pygame.mixer.init()
+    pygame.mixer.pre_init(frequency=22050, size=-16, channels=1, buffer=2048)
+    pygame.mixer.init()
+    _MIXER_OK = True
+except Exception as _mixer_err:  # no audio device, or SDL failed
+    print(f"[SarvamTTS] Audio output unavailable: {_mixer_err}")
+    _MIXER_OK = False
 
 from config import SARVAM_API_KEY
+
 SARVAM_API_URL = "https://api.sarvam.ai/text-to-speech/stream"
 
+
+def _call(cb):
+    if cb:
+        try:
+            cb()
+        except Exception as err:
+            print(f"[SarvamTTS] callback failed: {err}")
+
+
 class SarvamTTSClient:
-    """
-    Wraps Sarvam AI TTS and manages audio playback via pygame.mixer.
-    Uses concurrent queues to achieve gapless sentence-by-sentence streaming.
-    """
+    """Wraps Sarvam AI TTS and manages gapless playback via pygame.mixer."""
 
     def __init__(self):
         self._playback_lock = threading.Lock()
         self._current_temp_path: str | None = None
-        
-        self._sentence_queue = queue.Queue()
-        self._audio_queue = queue.Queue()
+        self._generation = 0
+        self._http = requests.Session()
+
+        self._sentence_queue: queue.Queue = queue.Queue()
+        self._audio_queue: queue.Queue = queue.Queue()
         self._is_running = True
+        self._warned_no_key = False
 
-        # Start background workers
-        self._synth_thread = threading.Thread(target=self._synthesis_worker, daemon=True)
-        self._playback_thread = threading.Thread(target=self._playback_worker, daemon=True)
-        self._synth_thread.start()
-        self._playback_thread.start()
+        threading.Thread(target=self._synthesis_worker, daemon=True).start()
+        threading.Thread(target=self._playback_worker, daemon=True).start()
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Public API
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── Public API ────────────────────────────────────────────────────────────
+
+    @property
+    def available(self) -> bool:
+        return _MIXER_OK and bool(SARVAM_API_KEY) and not SARVAM_API_KEY.startswith("your_")
 
     @property
     def is_playing(self) -> bool:
-        """True while TTS audio is actively playing through pygame.mixer."""
-        return pygame.mixer.music.get_busy() or not self._audio_queue.empty()
+        busy = _MIXER_OK and pygame.mixer.music.get_busy()
+        return busy or not self._audio_queue.empty() or not self._sentence_queue.empty()
 
-    def enqueue_sentence(self, text: str, on_done=None):
-        """Queue a sentence for background synthesis and playback."""
-        text = text.strip()
-        if text:
-            self._sentence_queue.put((text, on_done))
+    def enqueue_sentence(self, text: str, on_done=None, on_start=None):
+        """Queue a sentence for synthesis and playback. Empty text still runs
+        both callbacks in order, so tags attached to it are not lost."""
+        self._sentence_queue.put((self._generation, text.strip(), on_done, on_start))
 
     def speak(self, text: str, on_done=None):
-        """Backward compatibility: enqueue the full text as one chunk."""
         self.enqueue_sentence(text, on_done)
 
     def stop_playback(self):
-        """Immediately stop any ongoing TTS playback and clear all queues."""
-        # Clear sentence queue
-        while not self._sentence_queue.empty():
-            try:
-                self._sentence_queue.get_nowait()
-                self._sentence_queue.task_done()
-            except queue.Empty:
-                break
-                
-        # Clear audio queue and delete pending files
-        while not self._audio_queue.empty():
-            try:
-                path, on_done = self._audio_queue.get_nowait()
-                if os.path.exists(path):
+        """Stop playback now and drop everything queued (barge-in)."""
+        self._generation += 1
+        for q in (self._sentence_queue, self._audio_queue):
+            while True:
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                if q is self._audio_queue and item[1] and os.path.exists(item[1]):
                     try:
-                        os.unlink(path)
+                        os.unlink(item[1])
                     except OSError:
                         pass
-                if on_done:
-                    on_done()
-                self._audio_queue.task_done()
-            except queue.Empty:
-                break
-
-        # Stop active playback
-        if pygame.mixer.music.get_busy():
+                q.task_done()
+        if _MIXER_OK and pygame.mixer.music.get_busy():
             pygame.mixer.music.stop()
-            
         self._cleanup_temp_file()
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # Internal Workers
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── Workers ───────────────────────────────────────────────────────────────
 
     def _synthesis_worker(self):
-        """Pulls sentences, calls Sarvam API, and queues MP3s for playback."""
         while self._is_running:
             try:
-                text, on_done = self._sentence_queue.get(block=True, timeout=1.0)
+                gen, text, on_done, on_start = self._sentence_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
-
+            path = None
             try:
-                mp3_path = self._synthesize(text)
-                self._audio_queue.put((mp3_path, on_done))
+                if text and self.available:
+                    path = self._synthesize(text)
+                elif text and not self._warned_no_key:
+                    self._warned_no_key = True
+                    print("[SarvamTTS] SARVAM_API_KEY missing or no audio device: replies will not be spoken.")
             except Exception as error:
                 print(f"[SarvamTTS] Synthesis error: {error}")
-                if on_done:
-                    on_done()
             finally:
                 self._sentence_queue.task_done()
 
+            if gen != self._generation:  # interrupted while synthesising
+                if path and os.path.exists(path):
+                    os.unlink(path)
+                continue
+            self._audio_queue.put((gen, path, text, on_done, on_start))
+
     def _playback_worker(self):
-        """Pulls MP3s and plays them back-to-back."""
         while self._is_running:
             try:
-                mp3_path, on_done = self._audio_queue.get(block=True, timeout=1.0)
+                gen, path, text, on_done, on_start = self._audio_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
-
             try:
-                self._play_audio(mp3_path, on_done)
+                if gen != self._generation:
+                    continue
+                _call(on_start)
+                if path:
+                    self._play_audio(path, gen)
+                elif text:
+                    # No audio: give the reader roughly speaking time per sentence.
+                    time.sleep(min(0.25 + len(text) * 0.035, 4.0))
             except Exception as e:
                 print(f"[SarvamTTS] Playback error: {e}")
-                if on_done:
-                    on_done()
             finally:
                 self._audio_queue.task_done()
+                if gen == self._generation:
+                    _call(on_done)
 
     def _synthesize(self, text: str) -> str:
-        """Run Sarvam TTS sync request and save the MP3 to a temp file."""
-        headers = {
-            "api-subscription-key": SARVAM_API_KEY,
-            "Content-Type": "application/json"
-        }
-        
+        headers = {"api-subscription-key": SARVAM_API_KEY, "Content-Type": "application/json"}
         payload = {
             "text": text,
             "target_language_code": "en-IN",
@@ -146,50 +158,42 @@ class SarvamTTSClient:
             "pace": 1.1,
             "speech_sample_rate": 22050,
             "output_audio_codec": "mp3",
-            "enable_preprocessing": True
+            "enable_preprocessing": True,
         }
-
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
             tmp_path = tmp.name
 
         print(f"[SarvamTTS] Synthesising: {text[:40]}...")
-        with requests.post(SARVAM_API_URL, headers=headers, json=payload, stream=True) as response:
+        with self._http.post(SARVAM_API_URL, headers=headers, json=payload,
+                             stream=True, timeout=(8, 30)) as response:
+            if response.status_code in (401, 403):
+                raise RuntimeError(f"Sarvam rejected SARVAM_API_KEY ({response.status_code})")
             response.raise_for_status()
             with open(tmp_path, "wb") as f:
                 for chunk in response.iter_content(chunk_size=8192):
                     if chunk:
                         f.write(chunk)
-
-        print(f"[SarvamTTS] Synthesised {os.path.getsize(tmp_path) // 1024} KB for '{text[:20]}...'")
         return tmp_path
 
-    def _play_audio(self, mp3_path: str, on_done):
-        """Load and play the MP3, then clean up."""
-        import time as _time
-
+    def _play_audio(self, mp3_path: str, gen: int):
         with self._playback_lock:
             self._current_temp_path = mp3_path
-
         try:
             pygame.mixer.music.load(mp3_path)
             pygame.mixer.music.play()
-
-            # Use a tight-enough sleep instead of pygame.time.wait to avoid
-            # SDL timer interference with the Win32 message queue.
-            # Check every 100ms — fine-grained enough, but not hammering the GIL.
-            while pygame.mixer.music.get_busy():
-                _time.sleep(0.1)
+            while pygame.mixer.music.get_busy() and gen == self._generation:
+                time.sleep(0.05)
         finally:
+            try:
+                pygame.mixer.music.unload()
+            except Exception:
+                pass
             self._cleanup_temp_file()
-            if on_done:
-                on_done()
 
     def _cleanup_temp_file(self):
-        """Delete the temporary MP3 file after playback."""
         with self._playback_lock:
             path = self._current_temp_path
             self._current_temp_path = None
-
         if path and os.path.exists(path):
             try:
                 os.unlink(path)

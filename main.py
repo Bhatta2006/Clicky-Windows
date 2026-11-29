@@ -31,7 +31,25 @@ except Exception:
     pass
 
 
+def _already_running() -> bool:
+    """One Clicky at a time: a second launch just exits quietly."""
+    try:
+        global _instance_mutex  # keep the handle alive for the life of the process
+        _instance_mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\ClickyCompanionSingleInstance")
+        return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
 def main():
+    if _already_running():
+        print("🎯 Clicky is already running (look for the orb).")
+        try:
+            ctypes.windll.user32.MessageBoxW(None, "Clicky is already running.\nLook for the orb on your screen.",
+                                             "Clicky", 0x40 | 0x40000)
+        except Exception:
+            pass
+        return
     print("🎯 Clicky: Starting…")
 
     # ── Hidden root window ────────────────────────────────────────────────────
@@ -57,7 +75,7 @@ def main():
     tray_icon = run_system_tray(manager)
 
     print(
-        "🎯 Clicky: Ready. Triple-click Ctrl to activate, then hold Ctrl to talk. Right-click the tray icon for options."
+        "🎯 Clicky: Ready. Click the orb (or use the shortcut) to talk; right-click the orb for more."
     )
 
     # ── tkinter main loop ─────────────────────────────────────────────────────

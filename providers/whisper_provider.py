@@ -32,7 +32,7 @@ from config import (
     GROQ_API_KEY,
 )
 
-# Ensure the model download directory exists on E: drive
+# Ensure the model download directory exists
 os.makedirs(FASTER_WHISPER_DOWNLOAD_ROOT, exist_ok=True)
 
 
