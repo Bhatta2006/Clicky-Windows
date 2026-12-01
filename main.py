@@ -75,7 +75,7 @@ def main():
     tray_icon = run_system_tray(manager)
 
     print(
-        "🎯 Clicky: Ready. Click the orb (or use the shortcut) to talk; right-click the orb for more."
+        "🎯 Clicky: Ready. Hold Ctrl+Alt to talk; click the orb to pick a model, right-click it for more."
     )
 
     # ── tkinter main loop ─────────────────────────────────────────────────────

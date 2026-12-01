@@ -31,3 +31,6 @@ docs/*.pdf
 docs/*.pptx
 docs/rvce_assets/
 docs/build_nlp_*
+
+# Per-user choices saved by the app
+user_settings.json

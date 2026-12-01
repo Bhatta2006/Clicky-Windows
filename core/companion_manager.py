@@ -7,8 +7,8 @@ Stack
   Fallback         : OpenRouter (+ Groq / faster-whisper transcription)
 
 One turn
-  mic click / hotkey      → "listen" earcon, companion shows live bars
-  click again             → "stop" earcon, screenshot + active-app line (+ the
+  hold Ctrl+Alt          → "listen" earcon, companion shows live bars
+  let go                  → "stop" earcon, screenshot + active-app line (+ the
                             region the user boxed, if they used "Ask about this")
   Gemini streams          → text is cut into sentences; every [TAG] is attached
                             to the sentence it belongs to
@@ -24,6 +24,7 @@ the rest of the old answer.
 from __future__ import annotations
 
 import base64
+import ctypes
 import threading
 import time
 
@@ -37,13 +38,18 @@ from config import (
     PUSH_TO_TALK_KEYS,
     SEND_UI_ELEMENTS,
     SHOW_LISTENING_CURSOR,
+    MODEL_CHOICES,
     gemini_key_problem,
     is_gemini_model,
+    load_user_settings,
+    save_user_setting,
 )
 from core import earcons
 from core.dictation_manager import DictationManager
 from core.screen_capture import capture_all_monitors, exclude_window_from_capture
-from core.tag_router import RE_ANY_TAG, RE_DONE, RE_SCREEN_ACTION, TagRouter, strip_tags
+from core.tag_router import (RE_ANY_TAG, RE_DONE, RE_MODE, RE_NEXT, RE_SCREEN_ACTION, RE_WAITUSER, TagRouter,
+                             RE_WAIT, autonomous, changes_screen_tag,
+                             strip_tags)
 from providers.gemini_api import GeminiAPI
 from providers.tts_client import SarvamTTSClient
 from providers.whisper_provider import WhisperProvider
@@ -103,12 +109,20 @@ class SpeechPacer:
         self._lock = threading.Lock()
         self._ready = False  # sentence complete; held until the next word so trailing tags join it
         self.sentences = 0
+        # Set to a predicate(tag) -> bool: after such a tag (opening an app,
+        # pressing enter…) the rest of the reply was written about a screen the
+        # model hasn't seen yet, so it is neither spoken nor run.
+        self.cut_on = None
+        self.cut_at: int | None = None  # length of the reply that was used
 
     def feed(self, accumulated: str):
         if self._cancel.is_set():
             return
+        if self.cut_at is not None:
+            return
+        start = self._seen
         delta, self._seen = accumulated[self._seen:], len(accumulated)
-        for ch in delta:
+        for i, ch in enumerate(delta):
             if self._ready and not self._in_tag and ch not in " \n[":
                 self._ready = False
                 self._flush()
@@ -116,8 +130,11 @@ class SpeechPacer:
                 self._tag_buf += ch
                 if ch == "]":
                     self._in_tag = False
-                    self._tag_closed(self._tag_buf)
-                    self._tag_buf = ""
+                    closed, self._tag_buf = self._tag_buf, ""
+                    self._tag_closed(closed)
+                    if self.cut_on is not None and self.cut_on(closed):
+                        self.cut_at = start + i + 1
+                        return
                 elif ch == "\n" or len(self._tag_buf) > 400:  # not a tag after all
                     self._in_tag = False
                     self._buffer += self._tag_buf
@@ -180,7 +197,8 @@ class CompanionManager:
 
     def __init__(self, root):
         self._root = root
-        self._selected_model = GEMINI_MODEL
+        saved = load_user_settings().get("model")
+        self._selected_model = saved if saved in {c[0] for c in MODEL_CHOICES} else GEMINI_MODEL
         self._conversation_history: list = []
         self._voice_state = "idle"
         self._pipeline_cancel_event = threading.Event()
@@ -213,6 +231,13 @@ class CompanionManager:
                                      ui_locator=ui_locator, graph_renderer=graph_renderer,
                                      map_router=map_router)
         self._tag_router.on_point = self._on_pointed
+        self._tag_router.on_guide = self._on_guided
+        self._user_turn = None        # UserTurn while a lesson step waits for the user
+        self._step_cancel = None      # cancel event of the step that is running
+        # How the current request is handled: 'do' (Clicky does it all itself, the
+        # default), 'teach' (only when the user asks to be taught: waits for their
+        # clicks) or 'explain'. Set by the model's [MODE:...] tag on step 1.
+        self._turn_mode = None
 
         from core.click_watch import ClickWatch
         self._click_watch = ClickWatch(on_hit=self._on_click_hit, on_miss=self._on_click_miss)
@@ -242,9 +267,18 @@ class CompanionManager:
             except Exception as err:
                 print(f"[Companion] Ctrl+Alt hotkey unavailable: {err}")
 
+        # ── Esc: stop the running request / lesson / task loop ─────────────
+        self._esc = None
+        try:
+            from core.escape_key import EscapeKey
+            self._esc = EscapeKey(self._on_escape)
+            self._esc.start()
+        except Exception as err:
+            print(f"[Companion] Esc key unavailable: {err}")
+
         self._start_power_level_polling()
 
-        problem = gemini_key_problem() if is_gemini_model(self._selected_model) else ""
+        problem =gemini_key_problem() if is_gemini_model(self._selected_model) else ""
         if problem:
             print(f"[Companion] WARNING: {problem}")
             self._root.after(800, lambda: self._panel.update_status(problem))
@@ -252,16 +286,18 @@ class CompanionManager:
             print("[Companion] WARNING: Sarvam TTS unavailable: replies will be shown, not spoken.")
 
         hk = self.hotkey_label()
-        hint = f" or use {hk}" if hk else ""
+        talk = (hk[:1].upper() + hk[1:]) if hk else "Hold Ctrl+Alt"
         if not problem:
-            self._root.after(800, lambda: self._panel.update_status("Click to talk" + (f"  ·  {hk}" if hk else "")))
-        print(f"[Companion] Clicky is running. Click the mic{hint} to talk; right-click it for more.")
+            self._root.after(800, lambda: self._panel.update_status(f"{talk} to talk"))
+        print(f"[Companion] Clicky is running on {self._selected_model}. {talk} to talk; "
+              "click the orb to pick a model, right-click it for more.")
 
     # ── Public API (UI / tray) ────────────────────────────────────────────────
 
     def set_model(self, model_name: str):
         self._selected_model = model_name
         self._gemini.model = model_name
+        save_user_setting("model", model_name)
         print(f"[Companion] Model switched to {model_name}")
 
     def show_panel(self):
@@ -306,12 +342,53 @@ class CompanionManager:
     def set_sounds(self, on: bool):
         earcons.set_enabled(on)
 
+    # ── Esc: stop everything ─────────────────────────────────────────────────
+
+    def _is_busy(self) -> bool:
+        return (self._recording or self._voice_state != "idle" or self._user_turn is not None
+                or self._tag_router.actions.busy)
+
+    def _on_escape(self):
+        """Esc pressed anywhere (poller thread)."""
+        if not self._is_busy():
+            return  # Clicky is idle: Esc belongs to the app in front
+        if self._last_action_escape():
+            return  # that Escape was typed by Clicky itself ([KEY:escape])
+        self._root.after(0, self.stop_everything)
+
+    def _last_action_escape(self) -> bool:
+        from core import actions
+        return time.time() - getattr(actions, "last_escape_sent", 0.0) < 0.6
+
+    def stop_everything(self, reason: str = "Stopped"):
+        """End the running loop: speech, pending steps, lesson waits, queued
+        actions, and a recording in progress (discarded, not sent)."""
+        print("[Companion] Esc: stopping the current request")
+        self._pipeline_cancel_event.set()
+        self._pipeline_cancel_event = threading.Event()
+        self._tts.stop_playback()
+        self._click_watch.cancel()
+        self._stop_user_turn()
+        self._tag_router.actions.cancel()
+        if self._recording:
+            self._recording = False
+            self._dictation.stop_recording()
+            threading.Thread(target=self._whisper.stop_and_get_wav_bytes, daemon=True).start()
+        earcons.play("stop")
+        self._set_voice_state("idle")
+        self._overlay.clear_navigation()
+        self._overlay.toast(reason.lower(), good=False, ms=1400)
+        self._overlay.finish_turn(600)
+        self._panel.update_status(f"{reason}. Hold Ctrl+Alt to talk")
+
     def quit(self):
         print("[Companion] Shutting down…")
         if self._hotkey:
             self._hotkey.stop()
         if self._ptt:
             self._ptt.stop()
+        if self._esc:
+            self._esc.stop()
         self._click_watch.cancel()
         self._dictation.shutdown()
         self._tts.stop_playback()
@@ -329,8 +406,10 @@ class CompanionManager:
         self._pipeline_cancel_event = threading.Event()
         self._tts.stop_playback()
         self._click_watch.cancel()
+        self._stop_user_turn()
         self._tag_router.actions.cancel()
         self._recording = True
+        self._turn_mode = None  # a new request picks its own mode
         earcons.play("listen")
 
         def ui():
@@ -340,7 +419,7 @@ class CompanionManager:
             if SHOW_LISTENING_CURSOR:
                 self._overlay.show()
             self._set_voice_state("listening")
-            self._panel.update_status("Listening… click again when you're done")
+            self._panel.update_status("Listening… let go of Ctrl+Alt when you're done")
 
         self._root.after(0, ui)
         self._whisper.start()
@@ -357,7 +436,9 @@ class CompanionManager:
 
     # ── The turn ──────────────────────────────────────────────────────────────
 
-    _MAX_TASK_STEPS = 6  # look-again rounds for one request (first answer + 5)
+    # One request can take many rounds: Clicky's own actions ("do it for me"),
+    # or a guided lesson where each round is one step the USER performs.
+    _MAX_TASK_STEPS = 25
 
     def _run_ai_pipeline(self, cancel_event: threading.Event):
         region, self._pending_region = self._pending_region, None
@@ -381,11 +462,14 @@ class CompanionManager:
         except Exception as pipeline_error:
             self._turn_failed(pipeline_error)
 
-    def _run_step(self, cancel_event, wav_bytes, region, capture_box, step: int, prior: list):
-        """One look-and-act round. `prior` holds the full replies (with tags)
-        of earlier rounds of this same request."""
+    def _run_step(self, cancel_event, wav_bytes, region, capture_box, step: int, prior: list,
+                  note: str = ""):
+        """One look-and-respond round. `prior` holds the earlier replies (with
+        tags) of this same request, each followed by what happened after it."""
         screenshots = capture_box.get("screenshots", [])
         self._tag_router.set_screens(screenshots)
+        self._step_cancel = cancel_event
+        self._stop_user_turn()
         extra_parts = self._context_parts(region, capture_box.get("app", ""))
         if capture_box.get("tasks"):
             extra_parts.append({"text": capture_box["tasks"]})
@@ -396,11 +480,18 @@ class CompanionManager:
                 {"role": "user", "content": "[Voice request — the same audio is attached again below]"},
                 {"role": "assistant", "content": "\n".join(prior)},
             ]
+            if self._turn_mode == "teach":
+                how = ("you are teaching (mode teach): give the next single step and end it with [GUIDE:...] "
+                       "(or [WAITUSER] for typing).")
+            else:
+                how = ("you are doing this for the user (mode do): carry out the next actions yourself with "
+                       "action tags. never wait for the user and never ask them to click.")
             extra_parts.append({"text": (
-                f"task step {step}: these screenshots were taken after your actions above ran. "
-                "check whether they worked, then continue the user's original request with the next "
-                "actions. keep speech to a few words or none. add [DONE] when the request is complete "
-                "or can't be completed.")})
+                f"step {step} of the same request. {note} the screenshots were taken just now. "
+                f"first check whether the last step worked. then keep going toward the user's goal. {how} "
+                "if part of the request is still left, move on to it. if everything is finished and you can see "
+                "it on this screenshot, give a one or two sentence wrap-up and add [DONE]. if something went "
+                "wrong, say so in a few words and correct course.")})
         self._root.after(0, self._overlay.show)
 
         first = {"spoken": False}
@@ -411,26 +502,52 @@ class CompanionManager:
                 if step == 1:
                     earcons.play("reply")
                 self._root.after(0, lambda: (self._set_voice_state("responding"),
-                                             self._panel.update_status("Speaking…" if step == 1
-                                                                       else f"Working… step {step}")))
+                                             self._panel.update_status("Speaking…")))
             if text:
                 self._root.after(0, lambda t=text: self._overlay.set_caption(t))
                 self._last_sentence = text
             if tags:
-                self._tag_router.process(" ".join(tags))
+                joined = " ".join(tags)
+                m = RE_MODE.search(joined)
+                if m:
+                    self._turn_mode = m.group(1).lower()
+                    print(f"[Companion] Mode: {self._turn_mode}")
+                if self._turn_mode != "teach":
+                    joined = autonomous(joined)  # never wait for the user unless teaching
+                self._tag_router.process(joined)
+                m = RE_WAITUSER.search(joined)
+                if m and self._user_turn is None and not cancel_event.is_set():
+                    self._start_user_turn(None, None, (m.group(1) or "").strip(), cancel_event)
 
         pacer = SpeechPacer(self._tts, on_sentence_start, self._tag_router.process, cancel_event)
+        # Anything written after opening something / pressing enter describes a
+        # screen the model hasn't seen: don't say it or do it; look again instead.
+        pacer.cut_on = changes_screen_tag
+        if step == 1:
+            self._nudged = False
 
-        full_text, _ = self._gemini.stream_chat(
-            audio_wav_bytes=wav_bytes,
-            screenshots=screenshots,
-            conversation_history=history,
-            system_prompt=COMPANION_SYSTEM_PROMPT,
-            on_text_chunk=pacer.feed,
-            extra_parts=extra_parts,
-        )
+        self._tag_router.dropped_stale = False
+        full_text = ""
+        for attempt in (1, 2):  # a rare empty reply gets one quiet retry
+            full_text, _ = self._gemini.stream_chat(
+                audio_wav_bytes=wav_bytes,
+                screenshots=screenshots,
+                conversation_history=history,
+                system_prompt=COMPANION_SYSTEM_PROMPT,
+                on_text_chunk=pacer.feed,
+                extra_parts=extra_parts,
+            )
+            if full_text.strip() or cancel_event.is_set():
+                break
+            print("[Companion] Empty reply from the model; asking again")
         if cancel_event.is_set():
             return
+        cut_note = ""
+        if pacer.cut_at is not None and pacer.cut_at < len(full_text.rstrip()):
+            print(f"[Companion] Used the reply up to the screen change; dropped: {full_text[pacer.cut_at:][:80]!r}")
+            full_text = full_text[:pacer.cut_at]
+            cut_note = (" the rest of your last reply was not used, because it was written before you could see "
+                        "the new screen. continue from this screenshot.")
         print(f"[Companion] Reply (step {step}): {full_text[:160]}…")
 
         spoken_text = strip_tags(full_text)
@@ -439,24 +556,63 @@ class CompanionManager:
         elif spoken_text and self._conversation_history:
             self._conversation_history[-1]["content"] += " " + spoken_text
 
+        m = RE_MODE.search(full_text)
+        if m and self._turn_mode is None:
+            self._turn_mode = m.group(1).lower()
+        if self._turn_mode != "teach":
+            full_text = autonomous(full_text)
         acted = bool(RE_SCREEN_ACTION.search(full_text))
-        done = bool(RE_DONE.search(full_text))
-        go_on = acted and not done and step < self._MAX_TASK_STEPS
+        waits = bool(RE_WAITUSER.search(full_text)) or "[GUIDE:" in full_text.upper()
+        again = bool(RE_NEXT.search(full_text)) or bool(RE_WAIT.search(full_text))  # waited: look again
+        # [DONE] only counts once the model has SEEN the result. Written in the
+        # same reply as actions (or a step for the user), it is a guess: look
+        # again first. Only Esc or a verified [DONE] ends the loop.
+        claimed = bool(RE_DONE.search(full_text))
+        done = claimed and not acted and not waits
+        room = step < self._MAX_TASK_STEPS
+        history_so_far = prior + [full_text]
+        verify_note = ("you wrote [DONE] in the same reply as actions, before seeing their result. check this "
+                       "screenshot carefully: if the whole request really is finished, confirm in a few words "
+                       "and add [DONE] with no other actions; otherwise carry on." if claimed and acted else "")
+        verify_note += cut_note
+        # Mid-task, a reply that neither acts, waits, nor says [DONE] would quietly
+        # end the loop. In do mode, nudge the model once to carry on instead.
+        nudge = (self._turn_mode != "teach" and self._turn_mode != "explain" and step > 1 and not claimed
+                 and not (acted or waits or again) and not getattr(self, "_nudged", False) and room)
+        if nudge:
+            self._nudged = True
+            print("[Companion] Reply had no next action and no [DONE]; nudging once")
+            verify_note += (" your last reply had no action and no [DONE]. if the task is finished, confirm "
+                            "and add [DONE]; if you are waiting for something, add [WAIT:ms]; if you need the user, "
+                            "tell them and add [WAITUSER:what]; otherwise do the next actions.")
+        if self._tag_router.dropped_stale:
+            verify_note += (" some clicks you wrote after opening something or pressing enter were skipped, "
+                            "because their positions came from the old screen. do them now on this screenshot.")
 
         def after_speech():
             if cancel_event.is_set():
                 return
-            if go_on:
-                threading.Thread(target=self._continue_task, daemon=True,
-                                 args=(cancel_event, wav_bytes, step + 1, prior + [full_text])).start()
+            if not done and room and waits:
+                turn = self._user_turn
+                if turn is None:  # the tag never ran (e.g. unknown #id): wait for any click
+                    turn = self._start_user_turn(None, None, "", cancel_event)
+                threading.Thread(target=self._await_user, daemon=True,
+                                 args=(cancel_event, wav_bytes, step + 1, history_so_far, turn)).start()
                 return
+            self._stop_user_turn()
+            if not done and room and (acted or again or nudge):
+                threading.Thread(target=self._continue_task, daemon=True,
+                                 args=(cancel_event, wav_bytes, step + 1, history_so_far, verify_note)).start()
+                return
+            if not done and acted and not room:
+                print(f"[Companion] Stopped after {step} steps (limit)")
             self._root.after(0, lambda: (self._set_voice_state("idle"),
-                                         self._panel.update_status("Ready" if not acted else "Done"),
+                                         self._panel.update_status("Done" if step > 1 or acted else "Ready"),
                                          self._overlay.finish_turn()))
 
         pacer.finish(on_done=after_speech)
 
-    def _continue_task(self, cancel_event, wav_bytes, step: int, prior: list):
+    def _continue_task(self, cancel_event, wav_bytes, step: int, prior: list, note: str = ""):
         """Wait for the queued actions to finish, let the screen settle, look again."""
         try:
             self._root.after(0, lambda: (self._set_voice_state("processing"),
@@ -469,9 +625,91 @@ class CompanionManager:
             self._capture_screen_context(capture_box)
             if cancel_event.is_set():
                 return
-            self._run_step(cancel_event, wav_bytes, None, capture_box, step=step, prior=prior)
+            self._run_step(cancel_event, wav_bytes, None, capture_box, step=step, prior=prior, note=note)
         except Exception as err:
             self._turn_failed(err)
+
+    # ── Guided lessons: wait for the user to do the step ─────────────────────
+
+    def _on_guided(self, target, rect, label):
+        """[GUIDE:...] ran: Clicky is pointing at the next thing the user should click."""
+        cancel_event = self._step_cancel
+        if cancel_event is None or cancel_event.is_set():
+            return
+        if rect is None:
+            x, y = target
+            rect = (x - 30, y - 30, x + 30, y + 30)
+        self._last_point = (target, rect, label)
+        self._start_user_turn(target, rect, label, cancel_event)
+
+    def _start_user_turn(self, target, rect, label, cancel_event):
+        from core.click_watch import UserTurn
+
+        self._stop_user_turn()
+
+        def repoint(miss: bool):
+            if miss:
+                earcons.play("miss")
+            if target is None:
+                return
+            self._root.after(0, lambda: (
+                miss and self._overlay.toast(f"not quite, it's {label or 'this one'}", good=False),
+                self._overlay.animate_point_to(target[0], target[1], label or "here")))
+
+        self._user_turn = UserTurn(rect, label, cancel_event, busy=lambda: self._tag_router.actions.busy,
+                                   on_miss=lambda: repoint(True), on_remind=lambda: repoint(False),
+                                   # a login or a choice can take a while; a lesson click is quick
+                                   timeout_s=150 if rect else 300)
+        return self._user_turn
+
+    def _stop_user_turn(self):
+        turn, self._user_turn = self._user_turn, None
+        if turn is not None:
+            turn.stop()
+
+    def _await_user(self, cancel_event, wav_bytes, step: int, prior: list, turn):
+        try:
+            what = turn.label or "the highlighted spot"
+            self._root.after(0, lambda: (self._set_voice_state("idle"),
+                                         self._panel.update_status(
+                                             f"Your turn: {what}" if turn.rect else "Your turn… I'm watching")))
+            self._tag_router.actions.wait_idle(timeout=40)
+            kind, pos = turn.wait()
+            if cancel_event.is_set() or kind == "cancel":
+                return
+            if kind == "timeout":
+                print("[Companion] Lesson paused: no click from the user")
+                self._root.after(0, lambda: (self._panel.update_status("Paused. Talk to me to carry on"),
+                                             self._overlay.finish_turn(0)))
+                return
+            where = self._describe_point(pos)
+            note = {
+                "hit": f"the user clicked {what}, as you asked.",
+                "miss": f"the user clicked somewhere else{where} instead of {what}. look at what that did.",
+                "click": f"the user clicked{where}.",
+                "key": "the user pressed enter or tab.",
+            }[kind]
+            print(f"[Companion] User turn: {kind}{where}")
+            if kind == "hit":
+                earcons.play("yes")
+                self._root.after(0, lambda: self._overlay.toast("got it!", good=True))
+            # let the button come up and the app react (menus open, pages load)
+            deadline = time.time() + 3
+            while ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000 and time.time() < deadline:
+                time.sleep(0.03)
+            time.sleep(0.2)  # _continue_task adds its own settle pause
+            self._continue_task(cancel_event, wav_bytes, step, prior + [f"(then {note})"], note=note)
+        except Exception as err:
+            self._turn_failed(err)
+
+    def _describe_point(self, pos) -> str:
+        if not pos:
+            return ""
+        screen = next((s for s in self._tag_router._screens if s.contains(*pos)), None)
+        if screen is None:
+            return ""
+        nx, ny = screen.to_norm(*pos)
+        return f" at {nx},{ny}"
 
     def _turn_failed(self, pipeline_error):
         reason = str(pipeline_error) or pipeline_error.__class__.__name__

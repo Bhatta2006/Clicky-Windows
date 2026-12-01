@@ -37,6 +37,40 @@ from config import SARVAM_API_KEY
 SARVAM_API_URL = "https://api.sarvam.ai/text-to-speech/stream"
 
 
+_device_id = None  # default output the mixer was opened on
+
+
+def _follow_default_output() -> None:
+    """If Windows' default output changed since the mixer opened (headphones
+    connected, default switched), reopen the mixer on the new one.
+
+    Only called between replies. Holds AUDIO_LOCK so no sound (speech or
+    earcon) can be playing while the mixer closes, and makes the earcons
+    rebuild their sounds for the new mixer. Unknown device = leave it alone."""
+    global _MIXER_OK, _device_id
+    from core.audio_device import AUDIO_LOCK, default_output_id
+
+    current = default_output_id()
+    if current is None or current == _device_id:
+        return
+    first = _device_id is None
+    _device_id = current
+    if first and _MIXER_OK:
+        return  # the mixer was opened on this device at start-up
+    with AUDIO_LOCK:
+        try:
+            from core import earcons
+            earcons.forget_sounds()
+            pygame.mixer.music.stop()
+            pygame.mixer.quit()
+            pygame.mixer.init(frequency=22050, size=-16, channels=1, buffer=2048)
+            _MIXER_OK = True
+            print("[SarvamTTS] Output device changed: now speaking on the new default device")
+        except Exception as err:
+            print(f"[SarvamTTS] Couldn't open the audio output: {err}")
+            _MIXER_OK = False
+
+
 def _call(cb):
     if cb:
         try:
@@ -58,6 +92,7 @@ class SarvamTTSClient:
         self._audio_queue: queue.Queue = queue.Queue()
         self._is_running = True
         self._warned_no_key = False
+        self._last_played = 0.0  # when the previous sentence finished
 
         threading.Thread(target=self._synthesis_worker, daemon=True).start()
         threading.Thread(target=self._playback_worker, daemon=True).start()
@@ -135,9 +170,12 @@ class SarvamTTSClient:
             try:
                 if gen != self._generation:
                     continue
+                if path and time.time() - self._last_played > 2.5:
+                    _follow_default_output()  # a new reply: before anything plays
                 _call(on_start)
                 if path:
                     self._play_audio(path, gen)
+                    self._last_played = time.time()
                 elif text:
                     # No audio: give the reader roughly speaking time per sentence.
                     time.sleep(min(0.25 + len(text) * 0.035, 4.0))
@@ -178,14 +216,21 @@ class SarvamTTSClient:
     def _play_audio(self, mp3_path: str, gen: int):
         with self._playback_lock:
             self._current_temp_path = mp3_path
+        if not _MIXER_OK:
+            time.sleep(1.0)
+            self._cleanup_temp_file()
+            return
+        from core.audio_device import AUDIO_LOCK
         try:
-            pygame.mixer.music.load(mp3_path)
-            pygame.mixer.music.play()
+            with AUDIO_LOCK:
+                pygame.mixer.music.load(mp3_path)
+                pygame.mixer.music.play()
             while pygame.mixer.music.get_busy() and gen == self._generation:
                 time.sleep(0.05)
         finally:
             try:
-                pygame.mixer.music.unload()
+                with AUDIO_LOCK:
+                    pygame.mixer.music.unload()
             except Exception:
                 pass
             self._cleanup_temp_file()

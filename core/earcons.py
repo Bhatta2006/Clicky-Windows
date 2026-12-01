@@ -95,12 +95,24 @@ def is_enabled() -> bool:
     return _enabled
 
 
+def forget_sounds() -> None:
+    """The mixer is being reopened: these Sound objects belong to the old one
+    and would crash if played. They are rebuilt on the next play()."""
+    with _lock:
+        _sounds.clear()
+
+
 def play(name: str) -> None:
-    if not _enabled or not _ensure_loaded():
+    if not _enabled:
         return
-    snd = _sounds.get(name)
-    if snd is not None:
-        try:
-            snd.play()
-        except Exception:
-            pass
+    from core.audio_device import AUDIO_LOCK
+
+    with AUDIO_LOCK:  # never while the mixer is being reopened
+        if not _ensure_loaded():
+            return
+        snd = _sounds.get(name)
+        if snd is not None:
+            try:
+                snd.play()
+            except Exception:
+                pass

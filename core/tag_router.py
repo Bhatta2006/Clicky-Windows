@@ -20,6 +20,10 @@ origin, because the overlay window is placed at that origin.
 Supported tags  (P = "x,y" or "#id";  optional ":screenN" before the "]")
 --------------
   [POINT:P:label]          fly the blue cursor to P
+  [GUIDE:P:label]          point at P and wait for the USER to click it (guided lesson step)
+  [WAITUSER] / [WAITUSER:what]   wait for the user's next click or Enter, then look again
+  [NEXT]                   look at the screen again and keep going (no wait)
+  [SCROLL:P:amount]        scroll at P; amount in notches, positive = down
   [CLICK:P] [RCLICK:P] [DCLICK:P]
   [DRAG:P:P]
   [OPEN:url-or-app] [TYPE:text] [KEY:ctrl+l] [WAIT:ms]   (all actions run in order)
@@ -44,13 +48,16 @@ _P = r"(#\d+|\d+\s*,\s*\d+)"
 _SCR = r"(?::screen(\d+))?"
 _LABEL = r"(?::([^\]\[\n]*))?"
 
-_RE_POINT     = re.compile(r"\[POINT:" + _P + r"(?::([^\]:\n]*))?" + _SCR + r"\]", re.I)
-_RE_ACTION    = re.compile(r"\[(CLICK|RCLICK|DCLICK|DRAG|TYPE|KEY|OPEN|WAIT):([^\]\[\n]*)\]?", re.I)
+_RE_POINT     = re.compile(r"\[(POINT|GUIDE):" + _P + r"(?::([^\]:\n]*))?" + _SCR + r"\]", re.I)
+_RE_ACTION    = re.compile(r"\[(CLICK|RCLICK|DCLICK|DRAG|TYPE|KEY|OPEN|WAIT|SCROLL):([^\]\[\n]*)\]?", re.I)
 # Action tags that change something on screen (the agent loop re-checks after these).
-RE_SCREEN_ACTION = re.compile(r"\[(CLICK|RCLICK|DCLICK|DRAG|TYPE|KEY|OPEN):", re.I)
+RE_SCREEN_ACTION = re.compile(r"\[(CLICK|RCLICK|DCLICK|DRAG|TYPE|KEY|OPEN|SCROLL):", re.I)
+RE_GUIDE = re.compile(r"\[GUIDE:", re.I)
+RE_WAITUSER = re.compile(r"\[WAITUSER(?::([^\]\n]*))?\]", re.I)
+RE_NEXT = re.compile(r"\[NEXT\]", re.I)
 RE_DONE = re.compile(r"\[DONE(?::[^\]\n]*)?\]", re.I)
 _RE_ELEMENT   = re.compile(r"\[ELEMENT:([^:\]]+):([^\]]*)\]", re.I)
-_RE_BOX       = re.compile(r"\[BOX:(?:(#\d+)|(\d+\s*,\s*\d+):(\d+\s*,\s*\d+))" + _LABEL + r"\]?", re.I)
+_RE_BOX       = re.compile(r"\[BOX:(?:(#\d+)|(\d+\s*,\s*\d+)\s*[:,]\s*(\d+\s*,\s*\d+))" + _LABEL + r"\]?", re.I)
 _RE_CIRCLE    = re.compile(r"\[CIRCLE:" + _P + r":(\d+)" + _LABEL + r"\]?", re.I)
 _RE_ARROWLINE = re.compile(r"\[(ARROW|LINE):" + _P + ":" + _P + _LABEL + r"\]?", re.I)
 _RE_HIGHLIGHT = re.compile(r"\[HIGHLIGHT:" + _P + ":" + _P + _SCR + r"\]?", re.I)
@@ -62,7 +69,43 @@ _RE_CLEAR     = re.compile(r"\[CLEAR:([^\]]+)\]")
 _RE_LABEL_SCREEN = re.compile(r"\s*:?\s*screen(\d+)\s*$", re.I)
 
 # Anything tag-shaped, for producing the spoken/history text.
-RE_ANY_TAG = re.compile(r"\[(?:[A-Z]+:[^\]\n]*\]?|DONE\])")
+RE_ANY_TAG = re.compile(r"\[(?:[A-Z]+:[^\]\n]*\]?|(?:DONE|NEXT|WAITUSER)\])")
+
+
+RE_MODE = re.compile(r"\[MODE:\s*(teach|do|explain)\s*\]", re.I)
+_RE_GUIDE_FULL = re.compile(r"\[GUIDE:" + _P + r"(?::([^\]:\n]*))?" + _SCR + r"\]", re.I)
+
+
+def autonomous(text: str) -> str:
+    """'do' mode: Clicky never waits for the user. A [GUIDE] step becomes
+    "point at it and click it myself"; [WAITUSER] is dropped."""
+    def to_click(m):
+        p, label, scr = m.group(1), (m.group(2) or "").strip(), m.group(3)
+        suffix = f":screen{scr}" if scr else ""
+        return f"[POINT:{p}:{label or 'here'}{suffix}][CLICK:{p}{suffix}]"
+    # [WAITUSER] stays: in do mode it means "this needs the user (a password,
+    # a choice): wait for them, then carry on by myself".
+    return _RE_GUIDE_FULL.sub(to_click, text)
+
+
+_SCREEN_CHANGING_KEYS = {"enter", "return", "win", "alt+tab", "ctrl+t", "ctrl+n", "ctrl+w", "ctrl+tab",
+                         "ctrl+shift+t", "f5", "ctrl+r", "alt+left", "alt+right", "alt+f4", "backspace+alt"}
+
+
+def _changes_screen(combo: str) -> bool:
+    keys = "+".join(k.strip().lower() for k in combo.split("+"))
+    return keys in _SCREEN_CHANGING_KEYS or keys.startswith("win") or keys.endswith("+enter")
+
+
+RE_WAIT = re.compile(r"\[WAIT:", re.I)
+
+
+def changes_screen_tag(tag: str) -> bool:
+    """True for a tag after which the screen is no longer the one the model saw."""
+    m = re.fullmatch(r"\[(OPEN|KEY):([^\]]*)\]", tag.strip(), re.I)
+    if not m:
+        return False
+    return m.group(1).upper() == "OPEN" or _changes_screen(m.group(2))
 
 
 def strip_tags(text: str) -> str:
@@ -108,14 +151,22 @@ class TagRouter:
         from core.actions import ActionQueue
         self.actions = ActionQueue(
             before_each=lambda: overlay is not None and self._schedule(overlay.pause_navigation))
-        # Called as on_point(target_px, rect_px_or_None, label) after a POINT.
+        # Called as on_point(target_px, rect_px_or_None, label) after a POINT,
+        # and on_guide(...) with the same arguments after a GUIDE.
         self.on_point = None
+        self.on_guide = None
+        self._stale = False
+        self.dropped_stale = False  # a click was skipped this step (reported to the model)
 
     # ── Public ──────────────────────────────────────────────────────────────
 
     def set_screens(self, screenshots: Optional[List]) -> None:
         """Screens the model was shown this turn (used to map coordinates)."""
         self._screens = list(screenshots or [])
+        # Once an action in this reply changes the screen (opens an app, presses
+        # enter…), positions from the old screenshot are stale: later clicks in
+        # the same reply are dropped and done after the next look instead.
+        self._stale = False
 
     def process(self, text: str, screenshots: Optional[List] = None) -> None:
         """Parse every tag in *text*. With screenshots=None the screens from
@@ -203,11 +254,12 @@ class TagRouter:
             threading.Thread(target=_dispatch, daemon=True).start()
 
     def _handle_point(self, text: str) -> None:
-        """[POINT:x,y|#id:label:screenN] — only the first POINT is used."""
+        """[POINT|GUIDE:x,y|#id:label:screenN] — only the first one is used."""
         match = _RE_POINT.search(text)
         if not match:
             return
-        token, label, scr = match.group(1), match.group(2), match.group(3)
+        guide = match.group(1).upper() == "GUIDE"
+        token, label, scr = match.group(2), match.group(3), match.group(4)
         label, label_scr = _split_label(label)
         screen = self._screen(int(scr) if scr else label_scr)
         target = self._resolve(token, screen)
@@ -215,16 +267,17 @@ class TagRouter:
             return
         el = self._element(token, screen) if token.startswith("#") else None
         label = label or (el["name"] if el else "") or "here"
-        print(f"[TagRouter] POINT {token} -> screen px {target} '{label}'")
+        print(f"[TagRouter] {'GUIDE' if guide else 'POINT'} {token} -> screen px {target} '{label}'")
         self._schedule(lambda: self._overlay.animate_point_to(target[0], target[1], label))
         if el:  # outline the real control so the user sees exactly what is meant
             l, t = self._canvas(*el["rect"][:2])
             r, b = self._canvas(*el["rect"][2:])
             self._schedule(lambda: self._overlay.draw_bounding_box(l, t, r, b, ""))
-        if self.on_point:
+        callback = self.on_guide if guide else self.on_point
+        if callback:
             rect = tuple(el["rect"]) if el else None
             try:
-                self.on_point(target, rect, label)
+                callback(target, rect, label)
             except Exception as err:
                 print(f"[TagRouter] on_point failed: {err}")
 
@@ -235,6 +288,12 @@ class TagRouter:
 
         for m in _RE_ACTION.finditer(text):
             kind, arg = m.group(1).upper(), m.group(2).strip()
+            if kind in ("CLICK", "RCLICK", "DCLICK", "DRAG", "SCROLL") and getattr(self, "_stale", False):
+                print(f"[TagRouter] {kind}:{arg} skipped: the screen changed earlier in this reply")
+                self.dropped_stale = True
+                continue
+            if kind == "OPEN" or (kind == "KEY" and _changes_screen(arg)):
+                self._stale = True
             if kind in ("CLICK", "RCLICK", "DCLICK"):
                 pm = re.fullmatch(_P + _SCR, arg)
                 if not pm or self._clicker is None:
@@ -265,6 +324,18 @@ class TagRouter:
             elif kind == "OPEN" and arg and arg.lower() != "none":
                 # give the browser / app time to come up before the next step
                 self.actions.put("OPEN", lambda t=arg: actions.open_target(t), settle=2.5)
+            elif kind == "SCROLL":
+                pm = re.fullmatch(_P + r"\s*:\s*(-?\d+)" + _SCR, arg)
+                if not pm:
+                    continue
+                screen = self._screen(int(pm.group(3)) if pm.group(3) else None)
+                target = self._resolve(pm.group(1), screen)
+                if target is None:
+                    continue
+                notches = max(-30, min(30, int(pm.group(2))))
+                print(f"[TagRouter] SCROLL {notches} at {target}")
+                self.actions.put("SCROLL", lambda p=target, n=notches: actions.scroll(p[0], p[1], n),
+                                 settle=0.5)
             elif kind == "WAIT":
                 try:
                     ms = min(max(int(re.sub(r"\D", "", arg) or 1000), 0), 10000)

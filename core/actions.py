@@ -78,6 +78,8 @@ _KEY_ALIASES = {"return": "enter", "esc": "escape", "del": "delete", "control": 
                 "windows": "win", "cmd": "win", "pgup": "pageup", "pgdn": "pagedown",
                 "spacebar": "space", "back": "backspace"}
 
+last_escape_sent = 0.0  # time Clicky last pressed Escape itself
+
 # Combos that could lock, log off or wreck things are never pressed by the model.
 _BLOCKED_COMBOS = {("ctrl", "alt", "delete"), ("alt", "f4"), ("win", "l")}
 
@@ -93,7 +95,21 @@ def press_keys(combo: str) -> None:
         print(f"[Actions] KEY {combo} blocked")
         return
     print(f"[Actions] KEY {'+'.join(keys)}")
+    global last_escape_sent
+    if "escape" in keys:  # so the Esc-to-stop watcher knows this one was Clicky's
+        last_escape_sent = time.time()
     pyautogui.hotkey(*keys, interval=0.03)
+    if "escape" in keys:
+        last_escape_sent = time.time()
+
+
+def scroll(x: int, y: int, notches: int) -> None:
+    """Scroll at a point; positive notches scroll down."""
+    import pyautogui
+
+    print(f"[Actions] SCROLL {notches} at ({x}, {y})")
+    pyautogui.moveTo(x, y, duration=0.15)
+    pyautogui.scroll(-120 * notches)
 
 
 # ── Opening sites and apps ────────────────────────────────────────────────────
@@ -166,6 +182,10 @@ class ActionQueue:
 
     def reset_count(self) -> None:
         self.ran = 0
+
+    @property
+    def busy(self) -> bool:
+        return not self._idle.is_set()
 
     def wait_idle(self, timeout: float = 30.0) -> bool:
         return self._idle.wait(timeout)

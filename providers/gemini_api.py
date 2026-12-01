@@ -33,6 +33,8 @@ from config import (
 
 
 _NO_THINKING_CONFIG: set = set()  # models that rejected a thinkingConfig this session
+# models whose lowest thinking level is "low" (no "minimal"); learned at runtime too
+_LOW_THINKING_ONLY: set = {"gemini-3.8-flash"}
 
 
 def _thinking_config(model: str) -> Optional[dict]:
@@ -50,7 +52,7 @@ def _thinking_config(model: str) -> Optional[dict]:
             return {"thinkingBudget": 128}
         return {"thinkingBudget": 0 if mode == "off" else 512}
     if name.startswith("gemini-3"):
-        if "pro" in name:  # Pro models can't go below "low"
+        if "pro" in name or model in _LOW_THINKING_ONLY:  # can't go below "low"
             return {"thinkingLevel": "low"}
         return {"thinkingLevel": "minimal" if mode == "off" else "low"}
     return None
@@ -299,8 +301,8 @@ class GeminiAPI:
         )
 
         generation_config = {
-            # 2048 so action tags at the end of a reply are never cut off.
-            "maxOutputTokens": 2048,
+            # room for a thinking pass plus a full walkthrough, so tags at the end are never cut off.
+            "maxOutputTokens": 4096,
         }
         thinking = _thinking_config(self.model)
         if thinking:
@@ -349,11 +351,19 @@ class GeminiAPI:
 
             if (response.status_code == 400
                     and "thinkingConfig" in payload.get("generationConfig", {})):
-                # This model doesn't accept our thinking setting: retry with its default.
+                cfg = payload["generationConfig"]["thinkingConfig"]
+                response.close()
+                if cfg.get("thinkingLevel") == "minimal":
+                    # Newer models drop "minimal"; "low" is nearly as fast (the model's
+                    # own default can think for many seconds).
+                    print(f"[Gemini] {self.model} has no minimal thinking; using low.")
+                    _LOW_THINKING_ONLY.add(self.model)
+                    payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
+                    continue
+                # This model doesn't accept our thinking setting at all: use its default.
                 print(f"[Gemini] {self.model} rejected the thinking setting; using its default.")
                 _NO_THINKING_CONFIG.add(self.model)
                 payload["generationConfig"].pop("thinkingConfig", None)
-                response.close()
                 continue
 
             if response.status_code >= 400:
