@@ -6,6 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Clicky for Windows** — a native C# tray application that acts as an always-on AI companion. It:
 - Listens when the user holds **Ctrl+Alt** (push-to-talk)
+- Lets the user **circle a region with the mouse while talking** ("Point & Ask") to ground the answer on one object
 - Takes multi-monitor screenshots and scans UI elements via Windows UI Automation
 - Runs a **ReAct loop** (Reason → Act → Observe) using a vision-capable LLM
 - Speaks responses via TTS and performs actions (clicks, keyboard input, drawing) autonomously
@@ -83,6 +84,7 @@ Ctrl+Alt held → GlobalHotkey (WH_KEYBOARD_LL)
 1. Transcribe audio (Groq or Whisper.net)
 2. Capture all monitors (JPEG, downscaled)
 3. Pre-scan UIA → numbered yellow badges on screenshot
+4. If the user circled a region while talking → crop it as a "FOCUSED REGION" image (Point & Ask)
 
 **Agent loop per iteration:**
 1. Build system prompt (persona + action specs + SoM guide if badges visible)
@@ -98,6 +100,9 @@ Ctrl+Alt held → GlobalHotkey (WH_KEYBOARD_LL)
 
 **Set-of-Mark (SoM) element grounding**
 `UiaScanner.Scan()` walks the foreground window's accessibility tree (~80 elements). `ScreenCapture.CaptureAll(elements)` draws numbered yellow badges on the screenshot. `BuildManifest()` produces a text list like `[3] Button "OK"`. The LLM emits `[CLICKID:3]` instead of coordinate guesses. Coordinate grid fallback is used when no UIA elements are available (games, canvas apps).
+
+**Interactive visual grounding (Point & Ask)**
+While holding Ctrl+Alt to talk, the user can **hold the left mouse button and circle a region** ("what is this?", "explain this chart"). A transient `MouseHook` (WH_MOUSE_LL, armed only during push-to-talk → zero idle overhead) swallows the left button so the drag never reaches the app underneath, while letting mouse-moves through so the cursor still tracks. `SelectionManager` accumulates the points, drives a live lasso on the capture-excluded `OverlayController` (so the outline never bleeds into screenshots), and on mouse-up builds a `UserSelection` (bounding box clamped to one monitor, resolved screen number, DPI; sub-8px drags discarded as stray clicks). On push-to-talk release `CompanionManager` wraps it in a `GroundingContext` and threads it into `AgentLoop`. Each iteration the loop crops that region fresh via `ScreenCapture.CaptureRegion` (one small `CopyFromScreen`, no full re-capture) into a `FocusedRegion`, prepends it as the first **vision** image labeled "FOCUSED REGION", appends a grounding instruction to the Eyes + Brain system prompts (`SystemPrompt.Build(..., grounded)`), and leads the observation with the region's coordinate metadata. The crop flows through every provider unchanged because both LLM clients already loop over `images`. It is fully opt-in: draw nothing and the pipeline is byte-for-byte identical to before. `GroundingContext`/`UserSelection` are deliberately generic so future actions (click-this, OCR-this, translate-this) can reuse the same region.
 
 **Extensible action system**
 Every ability is an `IAction` implementation with: `Name`, `PromptSpec` (injected into system prompt), `Pattern` (regex), and `ExecuteAsync(ActionContext)`. `ActionRegistry` discovers all registered actions, builds the system prompt section, and dispatches from parsed response text in appearance order. Adding a new capability = one `IAction` class + one `.Register()` call.
@@ -158,7 +163,12 @@ For long/complex coding jobs ("build a react todo webapp") the foreground agent 
 | `src/Clicky/Core/Background/ShellRunner.cs` | Safe process execution with timeout for background workers |
 | `src/Clicky/Core/Background/WebTools.cs` | Fetch/search for background workers |
 | `src/Clicky/Core/Background/Workspace.cs` | Sandboxed directory management for background jobs |
-| `src/Clicky/Vision/ScreenCapture.cs` | Multi-monitor capture + SoM badge drawing |
+| `src/Clicky/Core/SelectionManager.cs` | Point & Ask lasso lifecycle: hook events → live overlay → `UserSelection` |
+| `src/Clicky/Core/GroundingContext.cs` | Wraps a `UserSelection`; crops it fresh per iteration into a `FocusedRegion` |
+| `src/Clicky/Input/MouseHook.cs` | WH_MOUSE_LL hook, armed only during push-to-talk; swallows LMB drag |
+| `src/Clicky/Vision/UserSelection.cs` | Circled region geometry + metadata (bounds, center, screen, DPI, relative position) |
+| `src/Clicky/Vision/FocusedRegion.cs` | The cropped region JPEG + its grounding label/metadata builders |
+| `src/Clicky/Vision/ScreenCapture.cs` | Multi-monitor capture + SoM badge drawing; `CaptureRegion` for Point & Ask crops |
 | `src/Clicky/Vision/UiaScanner.cs` | Windows UI Automation tree walk → `UiaElement` records |
 | `src/Clicky/Vision/DxgiChangeDetector.cs` | GPU dirty-rect polling for adaptive settle + change tracking |
 | `src/Clicky/Vision/CoordinateMapper.cs` | Screenshot pixel → physical screen pixel (DPI-aware) |

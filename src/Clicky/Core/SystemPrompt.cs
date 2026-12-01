@@ -220,18 +220,32 @@ public static class SystemPrompt
         - if the goal is already satisfied in the screenshot, emit [DONE] right away.
         """;
 
+    private const string GroundingBlock = """
+        ── focused region — the user pointed at something ─────────────────────────────────────
+        the user explicitly circled ONE region of the screen. an extra cropped image labeled
+        "FOCUSED REGION" is attached to this turn — it is exactly that highlighted object and is
+        the PRIMARY subject of the request. treat it as the main visual grounding:
+        - answer ONLY about this region unless the user explicitly asks about something outside it.
+        - use the full screenshot only for surrounding context, never as the subject.
+        - do NOT describe unrelated parts of the screen. "what is this / explain this / what does
+          this mean / read this" all refer to the focused region.
+        """;
+
     /// <summary>
     /// Compose the prompt: persona + screen-reading guide + targeting + pointing + agent mode
     /// + capabilities. When <paramref name="hasSomElements"/> is true the SoM badge guide leads
     /// and the coordinate grid is kept as the fallback note; otherwise the grid guide stands alone.
+    /// When <paramref name="grounded"/> is true a focused-region instruction is appended (Point &amp; Ask).
     /// </summary>
-    public static string Build(string? capabilities = null, bool hasSomElements = false)
+    public static string Build(string? capabilities = null, bool hasSomElements = false, bool grounded = false)
     {
         string clickGuide = hasSomElements
             ? $"{SomGuide}\n\n{CoordinateGuide}"
             : CoordinateGuide;
 
         var prompt = $"{Persona}\n\n{clickGuide}\n\n{Targeting}\n\n{PointingProtocol}\n\n{AgentMode}";
+        if (grounded)
+            prompt += $"\n\n{GroundingBlock}";
         if (!string.IsNullOrWhiteSpace(capabilities))
             prompt += $"\n\n{capabilities}";
         return prompt;
@@ -252,6 +266,34 @@ public static class SystemPrompt
             the user's goal will be provided.
 
             {clickGuide}
+
+            based on the user's goal and the current screen, briefly describe the relevant parts of the screen.
+            CRITICAL: identify the exact element IDs or grid coordinates that the reasoning module should interact with.
+            DO NOT output action tags (like [CLICKID:n] or [DONE:]). ONLY output your analysis and the recommended target IDs/coordinates. keep it under 3 sentences.
+            """;
+    }
+
+    /// <summary>
+    /// Specialized prompt for the visual grounding (Eyes) module. Instructs it to find targets
+    /// and output a concise analysis without emitting action tags.
+    /// </summary>
+    public static string BuildVisionPrompt(bool hasSomElements = false, bool grounded = false)
+    {
+        string clickGuide = hasSomElements
+            ? $"{SomGuide}\n\n{CoordinateGuide}"
+            : CoordinateGuide;
+
+        string focus = grounded
+            ? "\n\nFOCUSED REGION: the FIRST attached image (labeled \"FOCUSED REGION\") is a crop of the " +
+              "exact area the user circled — it is the PRIMARY subject. center your analysis on it and " +
+              "describe that object/text/error specifically; use the full screenshot only for context.\n"
+            : "";
+
+        return $"""
+            you are the visual grounding module for an ai agent. your job is to analyze the screen and provide a precise, concise visual analysis to the reasoning module.
+            the user's goal will be provided.
+
+            {clickGuide}{focus}
 
             based on the user's goal and the current screen, briefly describe the relevant parts of the screen.
             CRITICAL: identify the exact element IDs or grid coordinates that the reasoning module should interact with.

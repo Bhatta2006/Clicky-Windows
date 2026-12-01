@@ -27,9 +27,11 @@ public sealed class CompanionManager
     private readonly Dispatcher _ui;
 
     private readonly GlobalHotkey _hotkey = new();
+    private readonly MouseHook _mouseHook = new();
     private readonly AudioCapture _audio = new();
     private readonly ITranscriber _stt;
     private ILlmClient _llm;
+    private ILlmClient _visionLlm;
     private ILlmClient _visionLlm;
     private readonly ITextToSpeech _tts;
 
@@ -42,6 +44,7 @@ public sealed class CompanionManager
     private readonly ConcurrentQueue<BackgroundTask> _bgAnnounce = new();
 
     private OverlayController? _overlay;
+    private SelectionManager? _selection;   // "Point & Ask" lasso during push-to-talk
     private PanelWindow? _panel;
     private ChatInputWindow? _chatWindow;
     private CancellationTokenSource? _pipelineCts;
@@ -153,11 +156,13 @@ public sealed class CompanionManager
         Log.Info("CompanionManager starting…");
 
         _overlay = new OverlayController();
+        _selection = new SelectionManager(_mouseHook, _overlay);
 
         _hotkey.Pressed  += OnHotkeyPressed;
         _hotkey.Released += OnHotkeyReleased;
         _hotkey.EscapePressed += OnEscapePressed;
         _hotkey.ChatHotkeyPressed += OnChatHotkey;
+        _hotkey.ActivateHotkeyPressed += OnActivateHotkey;
         _hotkey.Start();
 
         _audio.PowerLevel += level => OnUi(() => _overlay?.SetPower(level));
@@ -194,7 +199,9 @@ public sealed class CompanionManager
         _hotkey.Released -= OnHotkeyReleased;
         _hotkey.EscapePressed -= OnEscapePressed;
         _hotkey.ChatHotkeyPressed -= OnChatHotkey;
+        _hotkey.ActivateHotkeyPressed -= OnActivateHotkey;
         _hotkey.Dispose();
+        _mouseHook.Dispose();
         try { _chatWindow?.Close(); } catch { }
         _audio.Dispose();
         _overlay?.Stop();
@@ -251,6 +258,7 @@ public sealed class CompanionManager
         _tts.Stop();
 
         _audio.StartRecording();
+        _selection?.Arm();   // start watching for a "Point & Ask" lasso
         SetState(VoiceState.Listening);
         SetStatus("Listening…");
     }
@@ -258,12 +266,18 @@ public sealed class CompanionManager
     private void OnHotkeyReleased()
     {
         var pcm = _audio.StopRecording();
+
+        // Take whatever region the user circled while talking (null if they drew nothing).
+        _selection?.Disarm();
+        var selected = _selection?.Take();
+        var grounding = selected is null ? null : new GroundingContext(selected);
+
         SetState(VoiceState.Processing);
         SetStatus("Thinking…");
 
         var cts = new CancellationTokenSource();
         _pipelineCts = cts;
-        _ = Task.Run(() => RunPipelineAsync(pcm, cts.Token));
+        _ = Task.Run(() => RunPipelineAsync(pcm, grounding, cts.Token));
     }
 
     private void OnEscapePressed()
@@ -280,6 +294,7 @@ public sealed class CompanionManager
         // Global stop: cancel any in-flight pipeline, silence TTS, wipe drawings, go idle.
         try { _pipelineCts?.Cancel(); } catch { }
         _tts.Stop();
+        _selection?.Cancel();        // drop any in-progress / pending lasso
         _overlay?.ClearAnnotations();
         BackToIdle();
 
@@ -297,6 +312,23 @@ public sealed class CompanionManager
         else if (_escStreak == 2)
         {
             _overlay?.ShowMessage("press esc again to quit", 1.2);
+        }
+    }
+
+    // ── Activate hotkey (Ctrl+Shift+S) ──────────────────────────────────────────
+    // Toggle push-to-talk: first press starts listening, second press (or Esc)
+    // stops recording and processes. Mirrors the Ctrl+Alt hold, but as a toggle.
+    private void OnActivateHotkey()
+    {
+        if (State == VoiceState.Listening)
+        {
+            // Already listening — stop recording and process (same as releasing Ctrl+Alt).
+            OnHotkeyReleased();
+        }
+        else
+        {
+            // Start listening (same as pressing Ctrl+Alt).
+            OnHotkeyPressed();
         }
     }
 
@@ -331,7 +363,7 @@ public sealed class CompanionManager
 
     // ── Pipeline (background) ──────────────────────────────────────────────────
     // Spoken input: transcribe + capture concurrently, then run the shared agent core.
-    private async Task RunPipelineAsync(byte[] pcm, CancellationToken ct)
+    private async Task RunPipelineAsync(byte[] pcm, GroundingContext? grounding, CancellationToken ct)
     {
         try
         {
@@ -343,6 +375,7 @@ public sealed class CompanionManager
             if (string.IsNullOrWhiteSpace(userText))
             {
                 Log.Info("Empty transcript — back to idle.");
+                OnUi(() => _overlay?.ClearAnnotations());   // drop any lasso left from this turn
                 BackToIdle();
                 return;
             }
@@ -351,7 +384,7 @@ public sealed class CompanionManager
             var screens = await capTask;
             ct.ThrowIfCancellationRequested();
 
-            await RunAgentCoreAsync(userText, screens, ct);
+            await RunAgentCoreAsync(userText, screens, grounding, ct);
         }
         catch (OperationCanceledException) { Log.Info("Pipeline cancelled."); }
         catch (Exception ex) { OnPipelineError(ex); }
@@ -364,7 +397,8 @@ public sealed class CompanionManager
             var screens = await Task.Run(ScreenCapture.CaptureAll, ct);
             ct.ThrowIfCancellationRequested();
 
-            await RunAgentCoreAsync(userText, screens, ct);
+            // Typed queries (Ctrl+Shift+C) have no lasso — full-screen grounding as before.
+            await RunAgentCoreAsync(userText, screens, grounding: null, ct);
         }
         catch (OperationCanceledException) { Log.Info("Pipeline cancelled."); }
         catch (Exception ex) { OnPipelineError(ex); }
@@ -372,7 +406,7 @@ public sealed class CompanionManager
 
     // Shared core: reason → act → observe until done, then update history + speak.
     // Used identically by spoken and typed input so they behave the same.
-    private async Task RunAgentCoreAsync(string userText, List<CapturedScreen> screens, CancellationToken ct)
+    private async Task RunAgentCoreAsync(string userText, List<CapturedScreen> screens, GroundingContext? grounding, CancellationToken ct)
     {
         OnUi(() =>
         {
@@ -391,10 +425,8 @@ public sealed class CompanionManager
                 goal:                userText,
                 initialScreens:      screens,
                 conversationHistory: _history,
-                brainLlm:            _llm,
-                visionLlm:           _visionLlm,
+                llm:                 _llm,
                 buildPrompt:         hasSom => SystemPrompt.Build(BuildCapabilities(), hasSom),
-                buildVisionPrompt:   hasSom => SystemPrompt.BuildVisionPrompt(hasSom),
                 actions:             _actions,
                 tts:                 _tts,
                 overlay:             _overlay,
@@ -402,7 +434,8 @@ public sealed class CompanionManager
                 onStatus:            s => OnUi(() => SetStatus(s)),
                 ct:                  ct,
                 startBackgroundTask: req => _background.Start(req).Title,
-                setAgentMode:        pin => OnUi(() => _overlay?.SetAgentMode(pin)));
+                setAgentMode:        pin => OnUi(() => _overlay?.SetAgentMode(pin)),
+                grounding:           grounding);
         }
         finally
         {

@@ -46,8 +46,8 @@ public sealed partial class AgentLoop
         IReadOnlyList<ChatMessage> conversationHistory,
         ILlmClient brainLlm,
         ILlmClient visionLlm,
-        Func<bool, string> buildPrompt,
-        Func<bool, string> buildVisionPrompt,
+        Func<bool, bool, string> buildPrompt,
+        Func<bool, bool, string> buildVisionPrompt,
         ActionRegistry actions,
         ITextToSpeech tts,
         OverlayController? overlay,
@@ -55,8 +55,10 @@ public sealed partial class AgentLoop
         Action<string> onStatus,
         CancellationToken ct,
         Func<string, string>? startBackgroundTask = null,
-        Action<bool>? setAgentMode = null)
+        Action<bool>? setAgentMode = null,
+        GroundingContext? grounding = null)
     {
+        bool grounded = grounding != null;
         var loopMessages   = new List<ChatMessage>();
         var currentScreens = initialScreens;
 
@@ -106,7 +108,10 @@ public sealed partial class AgentLoop
             var context = conversationHistory.Concat(loopMessages).ToList();
 
             bool hasSom = currentElements.Count > 0;
-            string systemPrompt = buildPrompt(hasSom);
+            string systemPrompt = buildPrompt(hasSom, grounded);
+
+            // Point & Ask: crop the circled region fresh this iteration so it tracks the live screen.
+            FocusedRegion? focus = grounding?.Capture();
 
             // Build the manifest text when SoM elements are present.
             string manifest = hasSom
@@ -131,36 +136,14 @@ public sealed partial class AgentLoop
                 ? $"{observationBase}\n\n{manifest}"
                 : observationBase;
 
+            // When the user circled a region, lead with its metadata so the model (and any future
+            // action planning) knows exactly where it sits in screen space.
+            if (focus is not null)
+                userText = $"[focused region] {focus.BuildMetadata()}\n\n{userText}";
+
             var images = currentScreens
                 .Select(s => new LlmImage(s.Jpeg, "image/jpeg", s.Label))
                 .ToList();
-
-            // --- NEW VISION STEP ---
-            string visionResponse = "";
-            try
-            {
-                onStatus(iter == 0 ? "looking…" : $"step {iter + 1} (looking)…");
-                string visionSystemPrompt = buildVisionPrompt(hasSom);
-                visionResponse = await visionLlm.StreamChatAsync(
-                    userText, images, Array.Empty<ChatMessage>(), visionSystemPrompt,
-                    onDelta: _ => { }, // Do not stream vision output to TTS
-                    ct: ct);
-                
-                ct.ThrowIfCancellationRequested();
-                string trunc = visionResponse.Length > 60 ? visionResponse[..60].Replace("\n", " ") + "..." : visionResponse.Replace("\n", " ");
-                Log.Info($"[Loop {iter + 1}] Vision analysis: {trunc}");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"Vision model failed: {ex.Message}");
-                visionResponse = "[vision analysis failed - proceed with caution]";
-            }
-
-            // Prepare text for the brain model
-            string brainUserText = $"{userText}\n\n--- Visual Grounding Analysis ---\n{visionResponse}\n--------------------------------";
-            var emptyImages = new List<LlmImage>();
-
-            onStatus(iter == 0 ? "thinking…" : $"step {iter + 1} (thinking)…");
 
             // Stream this iteration; TTS hears each chunk as it arrives.
             var chunker = new TtsChunker(tts);

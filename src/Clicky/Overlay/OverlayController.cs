@@ -150,6 +150,38 @@ public sealed class OverlayController
         foreach (var w in _windows) w.ClearAnnotations();
     }
 
+    // ── Selection lasso (Point & Ask) ─────────────────────────────────────────────
+    // Live freehand stroke the user traces while circling a region during push-to-talk.
+    // Rendered on the monitor that owns the stroke's start point; points crossing into
+    // another monitor simply clip at the edge. Called on the UI thread from the mouse hook.
+    private OverlayWindow? _selectionWindow;
+
+    /// <summary>Begin a new lasso anchored on the monitor under the start point.</summary>
+    public void BeginSelection(double physX, double physY) => RunUi(() =>
+        _selectionWindow = FindWindow(physX, physY) ?? _windows.FirstOrDefault());
+
+    /// <summary>Update the live lasso with the full physical-coordinate point list traced so far.</summary>
+    public void UpdateSelection(IReadOnlyList<(double X, double Y)> physPts) => RunUi(() =>
+    {
+        var win = _selectionWindow;
+        if (win is null || physPts.Count == 0) return;
+        var locals = physPts.Select(p => win.PhysicalToLocal(p.X, p.Y)).ToList();
+        win.SetSelectionStroke(locals);
+    });
+
+    /// <summary>Erase the lasso from every monitor and forget the anchor.</summary>
+    public void ClearSelection() => RunUi(() =>
+    {
+        foreach (var w in _windows) w.ClearSelectionStroke();
+        _selectionWindow = null;
+    });
+
+    private void RunUi(Action a)
+    {
+        if (_dispatcher.CheckAccess()) a();
+        else _dispatcher.InvokeAsync(a);
+    }
+
     public void Stop()
     {
         _followTimer.Stop();
